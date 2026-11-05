@@ -1100,5 +1100,105 @@ class CompactionTests(Fixture):
         self.assertIn('compacted_turns', summary)
 
 
+# The shape the served model returned in both live runs: right count, but objects.
+STRUCTURED_PLAN = {'assignments': [
+    {'id': 'task_1', 'worker_id': 1, 'focus': 'Benchmarking Static Multimodal Models',
+     'description': 'Extract reported accuracy and reliability metrics for static infant emotion models.',
+     'key_questions': ['What are the dominant architectures?', 'How do they handle distribution shift?'],
+     'output_format': 'List of papers with a summary of each.'},
+    {'id': 'task_2', 'worker_id': 2, 'focus': 'Continuous Learning Frameworks',
+     'description': 'Identify replay buffers and elastic weight consolidation in affective computing.',
+     'key_questions': ['Which techniques address catastrophic forgetting?']},
+    {'worker_id': 3, 'focus': 'Developmental Drift',
+     'description': 'Find longitudinal evidence that infant expressions change with age.'},
+]}
+
+
+class PlannerTests(Fixture):
+    async def plan(self, text, workers=3):
+        self.config.workers = workers
+        self.engine = self.build(Transport(lambda body: reply(text)))
+        return await self.engine.plan()
+
+    async def test_structured_plan_from_the_served_model_is_used(self):
+        tasks = await self.plan(json.dumps(STRUCTURED_PLAN))
+        self.assertFalse(self.events('recovery'))
+        self.assertEqual(tasks[0], 'Benchmarking Static Multimodal Models\n'
+                                   'Extract reported accuracy and reliability metrics for static infant emotion models.\n'
+                                   'What are the dominant architectures?\nHow do they handle distribution shift?')
+        self.assertIn('Continuous Learning Frameworks', tasks[1])
+        self.assertIn('catastrophic forgetting', tasks[1])
+        self.assertIn('Developmental Drift', tasks[2])
+
+    async def test_bookkeeping_and_output_formats_are_left_out(self):
+        tasks = await self.plan(json.dumps(STRUCTURED_PLAN))
+        for leftover in ('task_1', 'worker_id', 'output_format', 'List of papers', 'focus', 'description'):
+            self.assertNotIn(leftover, tasks[0])
+
+    async def test_structured_plan_is_saved_as_text_a_later_session_can_reuse(self):
+        tasks = await self.plan(json.dumps(STRUCTURED_PLAN))
+        self.assertEqual(json.loads((self.directory / 'plan.json').read_text())['assignments'], tasks)
+        self.assertEqual(self.engine.saved_assignments(), tasks)
+
+    async def test_flattened_plan_keeps_direct_round_searches_clean(self):
+        tasks = await self.plan(json.dumps(STRUCTURED_PLAN))
+        queries = self.engine.direct_queries(tasks)
+        self.assertTrue(any('Benchmarking' in query for query in queries), queries)
+        for query in queries:
+            self.assertNotRegex(query, r'(?i)\b(focus|description|key_questions)\b')
+
+    async def test_researchers_receive_the_plan(self):
+        self.config.workers, self.config.max_restarts = 1, 0
+        prompts = []
+        def model(body):
+            system = body['messages'][0]['content']
+            if 'plan literature' in system:
+                return reply(json.dumps({'assignments': STRUCTURED_PLAN['assignments'][:1]}))
+            if 'rigorous literature' in system:
+                return reply('# Paper')
+            prompts.append(system)
+            return reply('{"tool":"finish","args":{"reason":"done"}}')
+        await self.build(Transport(model)).run()
+        self.assertIn('Benchmarking Static Multimodal Models', prompts[0])
+
+    async def test_planner_is_told_the_expected_shape(self):
+        self.config.workers = 1
+        systems = []
+        await self.build(Transport(lambda body: (systems.append(body['messages'][0]['content']), reply('{"assignments":["a"]}'))[1])).plan()
+        self.assertIn('plain string', systems[0])
+
+    async def test_plain_strings_still_work(self):
+        self.assertEqual(await self.plan('{"assignments":[" Study A ","Study B"]}', workers=2), ['Study A', 'Study B'])
+        self.assertFalse(self.events('recovery'))
+
+    async def test_long_assignments_stay_capped(self):
+        tasks = await self.plan(json.dumps({'assignments': [{'description': 'x' * 9000}]}), workers=1)
+        self.assertEqual(len(tasks[0]), 4000)
+
+    async def test_unusable_plans_still_fall_back_to_defaults(self):
+        for text in ('{"assignments":[{"worker_id":1}]}', '{"assignments":[{"focus":"  "}]}', '{"assignments":[null]}',
+                     '{"assignments":[1]}', '{"assignments":"Study A"}', '{"assignments":{"focus":"Study A"}}',
+                     '{"assignments":[]}', '{"tasks":["a"]}', 'not json'):
+            with self.subTest(text=text):
+                self.assertIn('primary research papers', (await self.plan(text, workers=1))[0])
+
+    async def test_extra_assignments_are_shared_rather_than_lost(self):
+        """The served model returned several assignments when asked to plan for one worker."""
+        self.assertEqual(await self.plan('{"assignments":["a","b","c"]}', workers=1), ['a\nb\nc'])
+        self.assertIn('3 assignments for 1 workers', self.events('recovery')[-1]['summary'])
+        self.assertEqual(await self.plan('{"assignments":["a","b","c","d","e"]}', workers=2), ['a\nc\ne', 'b\nd'])
+
+    async def test_missing_assignments_use_defaults(self):
+        tasks = await self.plan('{"assignments":["a"]}', workers=3)
+        self.assertEqual(tasks[0], 'a')
+        self.assertIn('conflicting evidence', tasks[1])
+        self.assertIn('recent developments', tasks[2])
+        self.assertIn('1 assignments for 3 workers', self.events('recovery')[-1]['summary'])
+
+    async def test_unusable_entries_are_skipped_without_losing_the_rest(self):
+        self.assertEqual(await self.plan('{"assignments":[null,"a",{"worker_id":2},{"focus":"b"}]}', workers=2), ['a', 'b'])
+        self.assertFalse(self.events('recovery'))
+
+
 if __name__ == '__main__':
     unittest.main()
