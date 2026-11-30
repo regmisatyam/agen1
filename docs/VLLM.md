@@ -38,7 +38,7 @@ export BRAVE_SEARCH_API_KEY
 # export LOCAL_LLM_API_KEY
 ```
 
-`.env.example` lists the credential names. The application does not automatically load `.env` files. Do not put keys in proposals or commit them to Git.
+Alternatively, put them in `.env` (start from `cp .env.example .env`): agen1 loads `./.env` on every command, and variables exported in your shell take precedence. `.env` is git-ignored. Do not put keys in proposals or commit them to Git.
 
 Check connectivity and the served model name:
 
@@ -59,7 +59,7 @@ python -m agen1 run "Why does ice float in liquid water?" \
   --run-dir runs/vllm-first --verbose
 ```
 
-This command uses your real model and research providers: it does **not** use `--demo`. Each agent's conversation, tool call, result, and errors are displayed in the terminal. One concurrent generation is a conservative starting point for GPU memory use; the three researchers still run concurrently and queue model requests. Increase `--llm-concurrency` to 2 if your server handles the load comfortably.
+This command uses your real model and research providers: it does **not** use `--demo`. By default a session researches for 40% of its time (`--research-time`) and then builds and benchmarks code for its hypotheses in `runs/vllm-first/project/`; add `--research-only` for a literature review alone, as in earlier versions. Follow a run from another terminal with `python -m agen1 watch runs/vllm-first`. Each agent's conversation, tool call, result, and errors are displayed in the terminal. One concurrent generation is a conservative starting point for GPU memory use; the three researchers still run concurrently and queue model requests. Increase `--llm-concurrency` to 2 if your server handles the load comfortably.
 
 Inspect the result:
 
@@ -108,7 +108,7 @@ python -m agen1 run "Your research question" \
   --run-dir runs/my-research --verbose
 ```
 
-Set `--context-limit` to the `max_model_len` vLLM serves (default 100000). Agen1 keeps every request, prompt and output together, under that limit and compacts older context to do so. `--context-chars` is a softer character budget for the evidence and history in each researcher request; increase it when researchers need more context per step, at the cost of slower steps. `--max-tokens` is separate: an optional total across the whole session, off by default.
+Agen1 reads the window vLLM serves (`max_model_len`) automatically, also through gateways such as LiteLLM; `python -m agen1 doctor` prints it. Pass `--context-limit` only to use less of it, or when the server does not report one. Agen1 keeps every request, prompt and output together, under that limit: agents compact their conversations when a request would pass `--compact-at` (default 0.8) of it, and requests put the growing history before the changing status so vLLM's automatic prefix caching can reuse it. `--context-chars` is a softer character budget for the evidence and history in each researcher request; increase it when researchers need more context per step, at the cost of slower steps. `--max-tokens` is separate: an optional total across the whole session, off by default.
 
 `Ctrl+C` asks the runner to stop work and write a final draft. To add documents later, stop the run first:
 
@@ -122,7 +122,7 @@ python -m agen1 run --run-dir runs/my-research --hours 2 \
 
 Resume preserves sources, documents, and notes, and starts a new plan/time budget. Repeat the settings you want to use; model and permission options are not automatically restored from a prior command.
 
-To authorize autonomous Bash commands with your OS user's permissions, add `--allow-shell`. Add `--full-access` too if the file tools should access paths outside the run workspace. An enabled shell is not sandboxed. These options are not needed merely to import explicitly supplied documents.
+The build agent always runs Bash commands, with your OS user's permissions, in the run's `project/` directory; that directory is not a sandbox. `--allow-shell` additionally gives the *research* agents a shell, and `--full-access` lets file tools reach paths outside the run directory. Neither is needed to import supplied documents.
 
 ## vLLM troubleshooting
 
@@ -142,10 +142,10 @@ To authorize autonomous Bash commands with your OS user's permissions, add `--al
 
 Agen1 sends standard streaming chat requests with `model`, `messages`, `temperature`, `max_tokens`, and `stream: true`, and falls back to non-streaming if the server rejects that. Native tool-call parsing flags in vLLM are not required by this client; its JSON action protocol is handled by Agen1.
 
-## Verified before handoff
-
-The automated suite passed 33 tests, including actual HTTP against a temporary local server, PDF extraction, material import/resume, parallel workers, error recovery, supervision, and deadline cancellation. Offline runs with supplied materials at 0.01, 1, 3, and 6 seconds produced the expected drafts or explicit fallback. Your live vLLM model, API credentials, and long-duration research quality remain for you to validate.
+## Testing
 
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+The deterministic suite covers research, recovery, deadlines, materials, real HTTP against a temporary local server, and the build phase (hypotheses, the engineer's tools, benchmarks, restarts, memory). It does not exercise your live model: run a short session as above and check `agen1 status` and `BENCHMARKS.md`.

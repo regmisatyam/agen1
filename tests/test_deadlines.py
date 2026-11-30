@@ -105,13 +105,13 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
         config, journal, store, tools, sid = self.fixture(1)
         llm = ScenarioLLM(sid)
         engine = Engine(config, llm, tools, store, journal)
-        engine.research_deadline = time.monotonic() - 1
+        engine.phase_deadline = time.monotonic() - 1
         with self.assertRaises(TimeoutError):
             await engine.bounded_chat('researcher-1', [])
         self.assertEqual(llm.requests, [])
-        engine.research_deadline = time.monotonic() + 1
+        engine.phase_deadline = time.monotonic() + 1
         async def deadline_response(*args, **kwargs):
-            engine.research_deadline = time.monotonic() - 1
+            engine.phase_deadline = time.monotonic() - 1
             return json.dumps({'tool': 'note', 'args': {'text': 'Too late', 'citations': [sid]}})
         engine.bounded_chat = deadline_response
         state = Worker('researcher-1', 'Study density')

@@ -3,6 +3,50 @@ from pathlib import Path
 import os
 from urllib.parse import urlsplit
 import math
+import re
+
+
+DURATION = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(%|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\s*$", re.I)
+
+
+def load_env_file(path):
+    """Load KEY=value lines from a .env file. Variables already set in the environment win,
+    and empty values are skipped, so a copied template does not mark keys as configured."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return []
+    loaded = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if line.startswith("#") or not sep or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        else:
+            value = re.split(r"\s+#", value, maxsplit=1)[0].rstrip()
+        if value and key not in os.environ:
+            os.environ[key] = value
+            loaded.append(key)
+    return loaded
+
+
+def parse_share(text, total_seconds):
+    """Seconds for a share of the session: "40%", "90s", "45m" or "1.5h"."""
+    match = DURATION.match(str(text))
+    if not match:
+        raise ValueError(f"--research-time {text!r}: use a percentage or a duration with a unit, e.g. 40%, 90s, 45m, 1.5h")
+    value, unit = float(match[1]), match[2].lower()
+    if unit == "%":
+        if value > 100:
+            raise ValueError("--research-time percentage must be at most 100%")
+        return total_seconds * value / 100
+    return value * {"s": 1, "m": 60, "h": 3600}[unit[0]]
 
 
 @dataclass
@@ -27,8 +71,10 @@ class Config:
     max_steps: int = 500
     # Tokens across the whole session; 0 leaves the time budget in charge.
     max_tokens: int = 0
-    # The model's window for one request, prompt and output together.
+    # The model's window for one request, prompt and output together; 0 = ask the server.
     context_limit: int = 100_000
+    # Compact an agent's conversation when a request would pass this share of the window.
+    compact_at: float = .8
     max_output_tokens: int = 2048
     context_chars: int = 40_000
     supervisor_interval: float = 5
@@ -41,6 +87,26 @@ class Config:
     demo: bool = False
     proposal: list[Path] = field(default_factory=list)
     material: list[Path] = field(default_factory=list)
+    # Build phase: after research, turn hypotheses into code, benchmarks, and measured results.
+    # The CLI enables it; library callers opt in.
+    build: bool = False
+    # Share of the session for research; the rest, minus the writing reserve, is for building.
+    research_time: str = "40%"
+    hypotheses: list[str] = field(default_factory=list)
+    max_hypotheses: int = 3
+    # Longest single builder shell command; background processes have no limit.
+    command_timeout: float = 900
+    # How often the engine re-runs benchmarks on a snapshot while the builder works.
+    bench_interval: float = 300
+    # Long-term memory (mem0): auto, local, cloud, or off.
+    memory: str = "off"
+    memory_dir: Path | None = None
+    memory_user: str = "agen1"
+    memory_infer: bool = False
+    memory_config: Path | None = None
+
+    def research_seconds(self):
+        return parse_share(self.research_time, self.hours * 3600)
 
     def validate(self):
         if not self.topic.strip():
@@ -49,12 +115,16 @@ class Config:
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive")
-        for name in ("workers", "llm_concurrency", "max_steps", "context_limit", "max_output_tokens"):
+        for name in ("workers", "llm_concurrency", "max_steps", "max_output_tokens"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be positive")
+        if self.context_limit < 0:
+            raise ValueError("context_limit must be positive, or 0 to detect it from the server")
+        if not .3 <= self.compact_at <= .95:
+            raise ValueError("compact_at must be between 0.3 and 0.95 of the context window")
         if self.max_tokens < 0:
             raise ValueError("max_tokens must not be negative; 0 means no session cap")
-        if self.max_output_tokens * 2 > self.context_limit:
+        if self.context_limit and self.max_output_tokens * 2 > self.context_limit:
             raise ValueError("max_output_tokens must be at most half of context_limit")
         if self.max_restarts < 0:
             raise ValueError("max_restarts must not be negative")
@@ -64,5 +134,18 @@ class Config:
             raise ValueError("At most 16 workers are supported")
         if urlsplit(self.base_url).scheme not in ("http", "https"):
             raise ValueError("LLM URL must use http or https")
-        if self.full_access and not self.allow_shell:
-            raise ValueError("--full-access requires --allow-shell")
+        if self.full_access and not (self.allow_shell or self.build):
+            raise ValueError("--full-access requires --allow-shell or the build phase")
+        self.research_seconds()
+        for name in ("command_timeout", "bench_interval"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        if not 1 <= self.max_hypotheses <= 10:
+            raise ValueError("max_hypotheses must be between 1 and 10")
+        if len(self.hypotheses) > 10 or not all(h.strip() for h in self.hypotheses):
+            raise ValueError("Give at most 10 non-empty --hypothesis statements")
+        if self.memory not in ("auto", "local", "cloud", "off"):
+            raise ValueError("memory must be auto, local, cloud, or off")
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,99}$", self.memory_user):
+            raise ValueError("memory_user must be 1-100 letters, digits, '.', '_', '@' or '-'")

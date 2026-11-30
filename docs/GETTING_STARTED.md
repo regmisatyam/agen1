@@ -1,0 +1,179 @@
+# Getting started
+
+From a fresh checkout to a live run that researches, builds, and benchmarks: about ten minutes, plus the run itself. Commands assume macOS or Linux (use WSL2 on Windows) and Python 3.11 or newer.
+
+## 1. Install
+
+```bash
+cd agen1-research
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e '.[all]'
+agen1 --help
+```
+
+`.[all]` adds PDF reading (`pypdf`) and long-term memory (`mem0ai` + `fastembed`). Install only what you need with `.[pdf]` or `.[memory]`, or nothing extra with `pip install -e .`. Without the virtualenv activated, use `.venv/bin/agen1`, or `python -m agen1` from the repository.
+
+## 2. Try the offline demo (no model, no keys)
+
+```bash
+agen1 run "Can binary search speed up membership queries?" --demo --seconds 90 --run-dir runs/demo
+```
+
+You will see the whole pipeline in the terminal within a few seconds:
+
+1. researchers search and take notes (synthetic sources),
+2. the scientist saves a hypothesis to `hypotheses.json`,
+3. the engineer writes `project/system.py`, a benchmark script, and `benchmarks.json`, runs the benchmark, and records a measured result,
+4. a final benchmark run, a git checkpoint, and `paper.md`.
+
+Look at what it produced:
+
+```bash
+agen1 status runs/demo
+cat runs/demo/BENCHMARKS.md
+agen1 bench runs/demo          # run the benchmark yourself
+ls runs/demo/project
+```
+
+## 3. Point it at your model
+
+Any OpenAI-compatible server works: vLLM, Ollama (`http://127.0.0.1:11434/v1`), or LM Studio (`http://127.0.0.1:1234/v1`). The model must follow JSON instructions; native tool calling is not needed.
+
+```bash
+cp .env.example .env
+```
+
+Edit `.env`:
+
+```bash
+AGEN1_BASE_URL=http://127.0.0.1:8000/v1   # your server, ending in /v1
+AGEN1_MODEL=your-served-model-id          # exactly as listed by GET /v1/models
+LOCAL_LLM_API_KEY=                        # only if the server needs one
+SEMANTIC_SCHOLAR_API_KEY=                 # optional, raises paper-search rate limits
+BRAVE_SEARCH_API_KEY=                     # optional, enables web search
+```
+
+`agen1` reads `./.env` on every command. Anything you `export` in your shell takes precedence. Then check:
+
+```bash
+agen1 doctor
+```
+
+It lists which keys are set, whether PDF and memory support are installed, the models your server offers, and the model's **context window** (for example `Context window: 200,000 tokens (reported by the server)`). Fix `AGEN1_MODEL` if it is not in the list. Runs use the reported window automatically; set `AGEN1_CONTEXT_LIMIT` only if the server does not report one, or to use less of it.
+
+## 4. First live run
+
+Start short, to see how your model and hardware behave:
+
+```bash
+agen1 run "How do Bloom filters trade false-positive rate for memory against exact hash sets?" \
+  --seconds 900 --research-time 5m --run-dir runs/first \
+  --no-reasoning --request-timeout 180 --stall-seconds 600
+```
+
+What the options mean:
+
+| Option | Why |
+| --- | --- |
+| `--seconds 900` | the whole session: 15 minutes, including building and writing |
+| `--research-time 5m` | literature research gets up to 5 minutes; building gets the next 7 (plus any research time left unused); the last 3 are reserved for writing |
+| `--no-reasoning` | starts with thinking off; reasoning models otherwise spend their output budget thinking |
+| `--request-timeout 180`, `--stall-seconds 600` | generous limits for a local model |
+
+## 5. Watch it, and check the benchmarks while it writes
+
+Open a second terminal in the repository (activate the venv again):
+
+```bash
+agen1 watch runs/first
+```
+
+The dashboard refreshes every few seconds: phase and time left, evidence counts, hypotheses with their verdicts, what the builder just did, the benchmark table, and recent activity. `Ctrl+C` closes the dashboard; the run continues.
+
+Once the builder has written `benchmarks.json` (its first job), you can run the benchmarks yourself at any moment:
+
+```bash
+agen1 bench runs/first            # on a snapshot copy, so it never collides with the agent's edits
+agen1 bench runs/first --list     # what each benchmark runs
+cat runs/first/BENCHMARKS.md      # scoreboard: latest, best, target, trend
+git -C runs/first/project log --oneline   # a commit at every automatic benchmark run
+tail -f runs/first/activity.md    # every action in plain text
+```
+
+## 6. Read the results
+
+```bash
+agen1 status runs/first
+cat runs/first/paper.md
+cat runs/first/results.json
+```
+
+The paper cites retrieved sources as `[Sxxxxxxxxxx]` and reports only the measurements in `benchmarks/history.jsonl` and `results.json`. It is an AI-generated draft: check the citations, the code in `project/`, and whether the benchmarks really test the hypotheses.
+
+## 7. Longer runs, resuming, and your own hypotheses
+
+```bash
+# A working session: 1 hour of research, 3 of building
+agen1 run "Your question" --hours 4 --research-time 1h --run-dir runs/my-study \
+  --no-reasoning --request-timeout 180 --stall-seconds 600
+
+# Test your own hypotheses instead of the model's
+agen1 run "Your question" --hours 2 --run-dir runs/my-test \
+  --hypothesis "Caching embeddings halves end-to-end latency" \
+  --hypothesis "Quantizing to int8 costs less than 1% accuracy"
+
+# Resume: same run directory, new time budget; evidence, hypotheses, and code are kept
+agen1 run --run-dir runs/my-study --hours 2 --research-time 0%    # straight back to building
+
+# Literature review only, the original behavior
+agen1 run "Your question" --hours 1 --research-only --run-dir runs/review
+```
+
+Stop any run with `Ctrl+C`: agents stop, background processes are killed, and the paper is still written.
+
+## 8. Turn on long-term memory (mem0)
+
+If you installed `.[memory]` (or `.[all]`), memory is already on (`--memory auto`). Each run recalls what earlier runs found, hypothesized, measured, and learned, and stores its own. The first run downloads a small local embedding model (~70 MB).
+
+```bash
+agen1 memory search "bloom filter"          # what earlier runs remember
+agen1 memory add "Experiments must run on CPU; no GPU on this machine"
+```
+
+Memory lives in `~/.agen1/memory` (change it with `AGEN1_MEMORY_DIR`). To use an embedder you already serve instead, set for example `AGEN1_MEMORY_EMBEDDER=ollama:nomic-embed-text`. `--memory off` disables memory for one run. See the README's memory section for every option.
+
+## 9. How agen1 stays inside the context window
+
+You do not need to tune anything for this, but it helps to know what the log and dashboard are telling you:
+
+- Each agent gets only the context its job needs: researchers their assignment and conversation, the lead engineer a compact project view, each engineer one task.
+- When an agent's next request would pass 80% of the window (`--compact-at 0.8`), a compactor agent summarizes its oldest turns and the run logs a `compaction` event; the dashboard counts them on its `Context:` line.
+- When the notes outgrow the writer's window, analyst agents condense them in parallel into cited digests.
+- Requests keep the growing conversation first and the changing status last, so vLLM's prefix caching reuses the history and long contexts stay fast.
+
+Lower `--compact-at` (for example `0.5`) to keep prompts shorter and steps faster on slow hardware; raise it (up to `0.95`) to let agents keep more verbatim history.
+
+## 10. Before long unattended runs
+
+- The engineer runs shell commands **with your user's permissions** in `runs/<name>/project/`. That is a working directory, not a sandbox. For isolation, run agen1 as a separate user, or in a container or VM.
+- Check that `agen1 doctor` reports your model's context window. If it says the server did not report one, set `AGEN1_CONTEXT_LIMIT` (vLLM `max_model_len`).
+- If your GPU serves one request at a time, add `--llm-concurrency 1`.
+- Allow outbound HTTPS to `api.semanticscholar.org`, `api.openalex.org`, `api.search.brave.com`, and the sites your topic needs. The engineer may also need PyPI to install packages.
+
+## Troubleshooting
+
+| Symptom | What to do |
+| --- | --- |
+| `doctor` cannot connect | Check `AGEN1_BASE_URL` (must end in `/v1`) and that the server is running and reachable from this machine. |
+| `Requested model ... is not listed` | Copy an ID from the `Available models` line into `AGEN1_MODEL`. |
+| `Model returned empty/non-text content` | A reasoning model used its whole output budget: add `--no-reasoning`, or raise `--max-output-tokens` and `--request-timeout`. |
+| Build phase skipped | Fewer than 30 seconds were left after research. Give the run more time or a smaller `--research-time`. |
+| Benchmarks show `no_metric` | The benchmark did not print its metric. It must print a JSON object on its last line, e.g. `{"accuracy": 0.9}`. |
+| Memory shows `off (mem0 not installed)` | `pip install -e '.[memory]'`. |
+| Memory errors about a lock | Another process (a run, or `agen1 memory`) is using the local store; only one can at a time. |
+| Paper is a fallback | See `summary.json` and the `error`/`recovery` events in `events.jsonl`. |
+| Many `compaction` events, slow steps | The window is small or `--compact-at` is high. Check `agen1 doctor` reports the right window; lower `--compact-at` for faster steps. |
+| `Context window: ... default; the server did not report one` | Set `AGEN1_CONTEXT_LIMIT` to the model's real window. |
+
+More vLLM-specific advice: [VLLM.md](VLLM.md).
