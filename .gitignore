@@ -7,3 +7,5 @@ runs/
 build/
 dist/
 myresearch/
+.DS_Store
+.agen1/

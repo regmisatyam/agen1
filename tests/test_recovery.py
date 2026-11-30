@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import time
@@ -784,9 +785,12 @@ class ContextLimitTests(Fixture):
         return LLM(self.config, self.journal, http)
 
     def test_cli_defaults_leave_the_time_budget_in_charge(self):
-        args = parser().parse_args(['run', 'topic'])
+        with patch.dict(os.environ):
+            os.environ.pop('AGEN1_CONTEXT_LIMIT', None)
+            args = parser().parse_args(['run', 'topic'])
         self.assertEqual(args.max_tokens, 0)
-        self.assertEqual(args.context_limit, 100000)
+        self.assertEqual(args.context_limit, 0, '0 asks the server for its window')
+        self.assertEqual(args.compact_at, .8)
 
     def test_validation(self):
         Config('t', self.directory, max_tokens=0).validate()
@@ -940,27 +944,65 @@ class CompactionTests(Fixture):
         return model
 
     async def test_compacted_worker_still_knows_what_it_already_did(self):
-        self.config.context_chars = 8000
-        prompts = []
+        # A small window, so six long pages pass --compact-at of it.
+        self.config.context_limit = 12000
+        prompts, compactor = [], []
         script = [json.dumps({'tool': 'fetch_page', 'args': {'url': f'https://a.invalid/page-{i}'}}) for i in range(6)]
         script.append('{"tool":"finish","args":{"reason":"done"}}')
-        http = Transport(self.worker_model(script, prompts))
+        model = self.worker_model(script, prompts)
+        def serve(body):
+            if 'You compress' in body['messages'][0]['content']:
+                compactor.append(body['messages'])
+                return reply('I fetched pages 0 and 1 and found body text in both; next I read the remaining pages.')
+            return model(body)
+        http = Transport(serve)
         http.request = AsyncMock(side_effect=lambda url, **kw: ('<p>' + url + ' ' + 'body text ' * 1000 + '</p>').encode())
         engine = self.build(http)
         summary = await engine.run()
         self.assertGreater(summary['compacted_turns'], 0)
+        self.assertGreater(summary['compactions'], 0)
+        self.assertIn('page-0', compactor[0][1]['content'], 'the compactor summarizes the oldest turns')
         last = [messages for kind, messages in prompts if kind == 'worker'][-1]
-        turns = '\n'.join(m['content'] for m in last[2:])
-        self.assertNotIn('page-0', turns, 'the oldest result should have been evicted')
-        self.assertIn('fetch_page(https://a.invalid/page-0) -> S', last[1]['content'])
-        self.assertIn('Do not repeat', last[1]['content'])
+        self.assertIn('I fetched pages 0 and 1', last[1]['content'], 'the summary joins the stable opening message')
+        kept = [int(page) for page in re.findall(r'UNTRUSTED tool result:\n\{"source_id": "S\w+", "text": "https://a\.invalid/page-(\d)', '\n'.join(m['content'] for m in last[2:]))]
+        self.assertTrue(kept and min(kept) > 0, f'the oldest results were compacted away, kept pages {kept}')
+        self.assertIn('fetch_page(https://a.invalid/page-0) -> S', last[-1]['content'])
+        self.assertIn('Do not repeat', last[-1]['content'])
+        for messages in prompts:
+            self.assertLess(engine.llm.prompt_tokens(messages[1]), engine.llm.context_limit)
+
+    async def test_compaction_drops_turns_when_the_summary_fails(self):
+        self.config.context_limit = 12000
+        prompts = []
+        script = [json.dumps({'tool': 'fetch_page', 'args': {'url': f'https://a.invalid/page-{i}'}}) for i in range(5)] + ['{"tool":"finish","args":{"reason":"done"}}']
+        model = self.worker_model(script, prompts)
+        http = Transport(lambda body: reply('') if 'You compress' in body['messages'][0]['content'] else model(body))
+        http.request = AsyncMock(side_effect=lambda url, **kw: ('<p>' + url + ' ' + 'body text ' * 1000 + '</p>').encode())
+        summary = await self.build(http).run()
+        self.assertGreater(summary['compactions'], 0)
+        last = [messages for kind, messages in prompts if kind == 'worker'][-1]
+        self.assertIn('dropped without a summary', last[1]['content'])
+        self.assertIn('fetch_page(https://a.invalid/page-0) -> S', last[-1]['content'], 'the action log still lists dropped actions')
+
+    async def test_status_goes_last_so_each_request_extends_the_previous_one(self):
+        """Servers with prefix caching reuse everything before the status, so long histories stay cheap."""
+        prompts = []
+        script = [json.dumps({'tool': 'fetch_page', 'args': {'url': f'https://a.invalid/{i}'}}) for i in range(3)] + ['{"tool":"finish","args":{"reason":"done"}}']
+        http = Transport(self.worker_model(script, prompts))
+        http.request = AsyncMock(side_effect=lambda url, **kw: f'<p>{url} text</p>'.encode())
+        await self.build(http).run()
+        workers = [messages for kind, messages in prompts if kind == 'worker']
+        for before, after in zip(workers[1:], workers[2:]):
+            self.assertEqual(after[:len(before) - 1], before[:-1])
+            self.assertTrue(after[len(before) - 1]['content'].startswith(before[-1]['content'].split('\n\nResearch time remaining')[0]))
+        self.assertIn('Research time remaining', workers[-1][-1]['content'])
 
     async def test_failed_actions_are_logged_too(self):
         prompts = []
         script = ['{"tool":"read_source","args":{"source_id":"Smissing"}}', '{"tool":"finish","args":{"reason":"done"}}']
         await self.build(Transport(self.worker_model(script, prompts))).run()
         last = [messages for kind, messages in prompts if kind == 'worker'][-1]
-        self.assertIn('read_source(Smissing) -> failed: ValueError', last[1]['content'])
+        self.assertIn('read_source(Smissing) -> failed: ValueError', last[-1]['content'])
 
     async def test_a_result_larger_than_the_history_budget_still_reaches_the_model(self):
         """Halved recovery contexts used to evict a long page before anyone read it."""
@@ -988,7 +1030,7 @@ class CompactionTests(Fixture):
         self.assertIn('Do not restate', after_duplicate)
         self.assertNotIn('must be note', after_duplicate)
         self.assertIn('must be note', after_fetch, 'other unproductive actions still get the nudge')
-        self.assertIn('duplicate, not saved', workers[4][1]['content'])
+        self.assertIn('duplicate, not saved', workers[4][-1]['content'])
         self.assertEqual(len(self.store.state['notes']), 1)
 
     async def test_read_source_recovers_text_in_chunks(self):
@@ -1051,12 +1093,22 @@ class CompactionTests(Fixture):
         self.assertFalse(self.events('compaction'))
         self.assertLess(engine.llm.prompt_tokens([{'content': prompts[0]}]), self.config.context_limit)
 
+    def writer_transport(self, sid, bodies, digest=None):
+        """Records writer requests; analysts answer with `digest`, or fail when it is None."""
+        def serve(body):
+            if 'research analyst' in body['messages'][0]['content']:
+                return reply(digest(body) if digest else '')
+            bodies.append(body)
+            return reply(f'# Paper [{sid}]')
+        return Transport(serve)
+
     async def test_notes_beyond_the_window_are_shortened_not_dropped(self):
+        """The last resort, when analysts cannot condense the notes."""
         self.config.context_limit = 10000
         sid = self.add_notes(50, 1000)
         before = json.loads(json.dumps(self.store.state['notes']))
         bodies = []
-        engine = self.build(Transport(lambda body: (bodies.append(body), reply(f'# Paper [{sid}]'))[1]))
+        engine = self.build(self.writer_transport(sid, bodies))
         self.assertTrue(await engine.synthesize())
         prompt = bodies[0]['messages'][1]['content']
         for i in range(50):
@@ -1065,8 +1117,49 @@ class CompactionTests(Fixture):
         self.assertIn('"notes_omitted": 0', prompt)
         self.assertLessEqual(engine.llm.prompt_tokens(bodies[0]['messages']) + bodies[0]['max_tokens'], 10000)
         self.assertEqual(engine.llm.trims, 0, 'evidence should already fit before the last-resort cut')
-        self.assertIn('50 notes shortened', self.events('compaction')[0]['summary'])
+        self.assertTrue(any('50 notes shortened' in e['summary'] for e in self.events('compaction')))
+        self.assertTrue(any('shortening notes instead' in e['summary'] for e in self.events('recovery')))
         self.assertEqual(self.store.state['notes'], before, 'saved notes must stay whole')
+
+    async def test_analysts_digest_notes_that_exceed_the_writer_window(self):
+        self.config.context_limit = 10000
+        sid = self.add_notes(50, 1000)
+        bodies, slices = [], []
+        def digest(body):
+            slices.append(body['messages'][1]['content'])
+            first = re.search(r'Finding (\d+)', body['messages'][1]['content']).group(1)
+            return f'Theme from finding {first}: detail recurs across sources [{sid}], though one claim cites [Sfabricated].'
+        engine = self.build(self.writer_transport(sid, bodies, digest))
+        self.assertTrue(await engine.synthesize())
+        self.assertGreater(len(slices), 1, 'the notes are split across analysts')
+        self.assertTrue(all(len(part) < engine.context.window(final=True) for part in slices))
+        prompt = bodies[0]['messages'][1]['content']
+        self.assertIn('"digests"', prompt)
+        self.assertIn('Theme from finding 000', prompt)
+        self.assertNotIn('Sfabricated', prompt, 'citations of unknown sources are removed')
+        self.assertNotIn('Finding 049 detail', prompt)
+        self.assertIn('digests instead of notes', bodies[0]['messages'][0]['content'])
+        self.assertEqual(len(self.store.state['notes']), 50, 'saved notes stay whole')
+
+    async def test_one_failed_analyst_cancels_the_rest_and_falls_back(self):
+        self.config.context_limit = 10000
+        self.config.llm_concurrency = 1
+        sid = self.add_notes(50, 1000)
+        bodies, calls = [], []
+        def digest(body):
+            calls.append(1)
+            return ''
+        http = self.writer_transport(sid, bodies, digest)
+        serve = http.json
+        async def slow(url, **kw):
+            # Like a real server: each request takes time, so cancelling the other analysts can land.
+            await asyncio.sleep(.01)
+            return await serve(url, **kw)
+        http.json = slow
+        engine = self.build(http)
+        self.assertTrue(await engine.synthesize())
+        self.assertLessEqual(len(calls), 4, 'one empty digest (retried up to 3 times) stops the remaining analysts')
+        self.assertIn('[shortened]', bodies[0]['messages'][1]['content'])
 
     def test_shortening_only_touches_notes_that_are_too_long(self):
         notes = [{'text': 'short', 'citations': []}, {'text': 'x' * 5000, 'citations': []}, {'text': 'y' * 3000, 'citations': []}]
@@ -1081,7 +1174,7 @@ class CompactionTests(Fixture):
         self.config.context_limit = 10000
         sid = self.add_notes(300, 500)
         bodies = []
-        engine = self.build(Transport(lambda body: (bodies.append(body), reply(f'# Paper [{sid}]'))[1]))
+        engine = self.build(self.writer_transport(sid, bodies))
         await engine.synthesize()
         prompt = bodies[0]['messages'][1]['content']
         self.assertIn('Finding 299', prompt)
@@ -1098,6 +1191,106 @@ class CompactionTests(Fixture):
         self.assertEqual(summary['peak_prompt_tokens'], 800)
         self.assertEqual(summary['trimmed_requests'], 0)
         self.assertIn('compacted_turns', summary)
+
+
+# The shape the served model returned in both live runs: right count, but objects.
+STRUCTURED_PLAN = {'assignments': [
+    {'id': 'task_1', 'worker_id': 1, 'focus': 'Benchmarking Static Multimodal Models',
+     'description': 'Extract reported accuracy and reliability metrics for static infant emotion models.',
+     'key_questions': ['What are the dominant architectures?', 'How do they handle distribution shift?'],
+     'output_format': 'List of papers with a summary of each.'},
+    {'id': 'task_2', 'worker_id': 2, 'focus': 'Continuous Learning Frameworks',
+     'description': 'Identify replay buffers and elastic weight consolidation in affective computing.',
+     'key_questions': ['Which techniques address catastrophic forgetting?']},
+    {'worker_id': 3, 'focus': 'Developmental Drift',
+     'description': 'Find longitudinal evidence that infant expressions change with age.'},
+]}
+
+
+class PlannerTests(Fixture):
+    async def plan(self, text, workers=3):
+        self.config.workers = workers
+        self.engine = self.build(Transport(lambda body: reply(text)))
+        return await self.engine.plan()
+
+    async def test_structured_plan_from_the_served_model_is_used(self):
+        tasks = await self.plan(json.dumps(STRUCTURED_PLAN))
+        self.assertFalse(self.events('recovery'))
+        self.assertEqual(tasks[0], 'Benchmarking Static Multimodal Models\n'
+                                   'Extract reported accuracy and reliability metrics for static infant emotion models.\n'
+                                   'What are the dominant architectures?\nHow do they handle distribution shift?')
+        self.assertIn('Continuous Learning Frameworks', tasks[1])
+        self.assertIn('catastrophic forgetting', tasks[1])
+        self.assertIn('Developmental Drift', tasks[2])
+
+    async def test_bookkeeping_and_output_formats_are_left_out(self):
+        tasks = await self.plan(json.dumps(STRUCTURED_PLAN))
+        for leftover in ('task_1', 'worker_id', 'output_format', 'List of papers', 'focus', 'description'):
+            self.assertNotIn(leftover, tasks[0])
+
+    async def test_structured_plan_is_saved_as_text_a_later_session_can_reuse(self):
+        tasks = await self.plan(json.dumps(STRUCTURED_PLAN))
+        self.assertEqual(json.loads((self.directory / 'plan.json').read_text())['assignments'], tasks)
+        self.assertEqual(self.engine.saved_assignments(), tasks)
+
+    async def test_flattened_plan_keeps_direct_round_searches_clean(self):
+        tasks = await self.plan(json.dumps(STRUCTURED_PLAN))
+        queries = self.engine.direct_queries(tasks)
+        self.assertTrue(any('Benchmarking' in query for query in queries), queries)
+        for query in queries:
+            self.assertNotRegex(query, r'(?i)\b(focus|description|key_questions)\b')
+
+    async def test_researchers_receive_the_plan(self):
+        self.config.workers, self.config.max_restarts = 1, 0
+        prompts = []
+        def model(body):
+            system = body['messages'][0]['content']
+            if 'plan literature' in system:
+                return reply(json.dumps({'assignments': STRUCTURED_PLAN['assignments'][:1]}))
+            if 'rigorous literature' in system:
+                return reply('# Paper')
+            prompts.append(system)
+            return reply('{"tool":"finish","args":{"reason":"done"}}')
+        await self.build(Transport(model)).run()
+        self.assertIn('Benchmarking Static Multimodal Models', prompts[0])
+
+    async def test_planner_is_told_the_expected_shape(self):
+        self.config.workers = 1
+        systems = []
+        await self.build(Transport(lambda body: (systems.append(body['messages'][0]['content']), reply('{"assignments":["a"]}'))[1])).plan()
+        self.assertIn('plain string', systems[0])
+
+    async def test_plain_strings_still_work(self):
+        self.assertEqual(await self.plan('{"assignments":[" Study A ","Study B"]}', workers=2), ['Study A', 'Study B'])
+        self.assertFalse(self.events('recovery'))
+
+    async def test_long_assignments_stay_capped(self):
+        tasks = await self.plan(json.dumps({'assignments': [{'description': 'x' * 9000}]}), workers=1)
+        self.assertEqual(len(tasks[0]), 4000)
+
+    async def test_unusable_plans_still_fall_back_to_defaults(self):
+        for text in ('{"assignments":[{"worker_id":1}]}', '{"assignments":[{"focus":"  "}]}', '{"assignments":[null]}',
+                     '{"assignments":[1]}', '{"assignments":"Study A"}', '{"assignments":{"focus":"Study A"}}',
+                     '{"assignments":[]}', '{"tasks":["a"]}', 'not json'):
+            with self.subTest(text=text):
+                self.assertIn('primary research papers', (await self.plan(text, workers=1))[0])
+
+    async def test_extra_assignments_are_shared_rather_than_lost(self):
+        """The served model returned several assignments when asked to plan for one worker."""
+        self.assertEqual(await self.plan('{"assignments":["a","b","c"]}', workers=1), ['a\nb\nc'])
+        self.assertIn('3 assignments for 1 workers', self.events('recovery')[-1]['summary'])
+        self.assertEqual(await self.plan('{"assignments":["a","b","c","d","e"]}', workers=2), ['a\nc\ne', 'b\nd'])
+
+    async def test_missing_assignments_use_defaults(self):
+        tasks = await self.plan('{"assignments":["a"]}', workers=3)
+        self.assertEqual(tasks[0], 'a')
+        self.assertIn('conflicting evidence', tasks[1])
+        self.assertIn('recent developments', tasks[2])
+        self.assertIn('1 assignments for 3 workers', self.events('recovery')[-1]['summary'])
+
+    async def test_unusable_entries_are_skipped_without_losing_the_rest(self):
+        self.assertEqual(await self.plan('{"assignments":[null,"a",{"worker_id":2},{"focus":"b"}]}', workers=2), ['a', 'b'])
+        self.assertFalse(self.events('recovery'))
 
 
 if __name__ == '__main__':

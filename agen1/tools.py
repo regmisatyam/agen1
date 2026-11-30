@@ -49,8 +49,12 @@ TOOL_ARGS = {
     "read_file": (("path",), ()),
     "write_file": (("path", "content"), ()),
     "shell": (("command",), ()),
+    "recall": (("query",), ()),
     "finish": ((), ("reason",)),
 }
+
+# Appended to TOOL_HELP only when long-term memory is on, so models do not call a missing tool.
+RECALL_HELP = "- recall(query: str): search long-term memory of earlier runs (findings, hypotheses, experiment results, lessons). Memories are unverified leads: confirm them with a source before noting.\n"
 
 
 def plain_text(value):
@@ -86,6 +90,8 @@ class Tools:
         self.web_lock = asyncio.Lock()
         self.last_web_call = 0
         self.material_reads = {}
+        # Long-term memory (agen1.memory.Memory); set by the caller when enabled.
+        self.memory = None
 
     def path(self, value):
         path = (self.workspace / value).resolve()
@@ -147,26 +153,11 @@ class Tools:
 
 
     async def search_openalex(self, query):
-        import os
-        from urllib.parse import urlencode
-
-        api_key = os.getenv("OPENALEX_API_KEY")
-
-        if not api_key:
-            raise RuntimeError(
-                "OPENALEX_API_KEY is missing. "
-                "Export OPENALEX_API_KEY before starting research."
-            )
-
-        params = {
-            "search": query,
-            "per-page": 5,
-            "api_key": api_key,
-        }
-
-        url = "https://api.openalex.org/works?" + urlencode(params)
-
-        data = await self.http.json(url)
+        params = {"search": query, "per-page": 5}
+        # A key raises OpenAlex's daily allowance; without one, requests share the keyless limit.
+        if api_key := os.getenv("OPENALEX_API_KEY"):
+            params["api_key"] = api_key
+        data = await self.http.json("https://api.openalex.org/works?" + urlencode(params))
 
         found, progress = [], False
 
@@ -310,6 +301,11 @@ class Tools:
         return {"source_id": source_id, "title": source["title"], "material_role": source["material_role"],
                 "text": chunk, "offset": offset, "next_offset": offset + len(chunk),
                 "eof": offset + len(chunk) >= len(text), "progress": progress}
+
+    async def recall(self, query):
+        if self.memory is None or not self.memory.enabled:
+            raise ValueError("Long-term memory is off for this run")
+        return {"memories": await self.memory.recall(query), "progress": False}
 
     async def read_file(self, path):
         with self.path(path).open(encoding="utf-8") as f:

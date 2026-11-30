@@ -1,205 +1,257 @@
 # Agen1 Research
 
-A local-first, autonomous research runner for Linux/macOS terminals. Give it a question and a time budget. A planner delegates to parallel researchers, a supervisor detects stalled or repetitive work, and a writer creates a cited Markdown paper draft from the gathered evidence.
+A local-first autonomous research lab for your terminal. Give it a question and a time budget, and it will:
 
-This is an initial working implementation. The offline workflow and automated tests are verified; real model quality, live provider access, and multi-hour runs still need validation on your machine. Papers are research drafts, not independently verified scientific results.
+1. **Research** the literature with parallel agents (Semantic Scholar, OpenAlex, Brave, page and PDF reading), saving source-linked findings.
+2. **Hypothesize**: turn those findings into testable, computational hypotheses.
+3. **Build and run**: an engineer agent with a real terminal writes benchmarks first, then the system, runs experiments, and records measured results. You can check the benchmarks at any time while it works.
+4. **Write** a cited paper covering the literature, hypotheses, setup, and measured results.
+
+It runs against any OpenAI-compatible model server (vLLM, Ollama, LM Studio), keeps long-term memory across runs with [mem0](https://github.com/mem0ai/mem0), and records everything it does to disk.
+
+> **New here?** Follow [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md): install, offline demo, first live run, in about ten minutes.
+
+```
+ session (--hours / --seconds)
+ ├─ research ─────────────┤├─ build: hypotheses → benchmarks → code → experiments ─┤├─ write ─┤
+ │  --research-time (40%)  ││  the rest of the session                               ││ ≤ 5 min │
+ │  unused time rolls over ─┘│  benchmarks re-run every --bench-interval              ││  paper  │
+```
 
 ## Quick start
 
-Python **3.11+** is required. The core application has no third-party Python dependencies. From this repository:
+Python **3.11+**. The core has no third-party dependencies.
 
 ```bash
-python3 -m agen1 run "How can retrieval-augmented generation reduce factual errors?" \
-  --demo --hours 0.01 --run-dir runs/demo
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e '.[all]'        # PDF reading + mem0 memory; plain `pip install -e .` also works
+
+# Offline demo: synthetic research, then a real (tiny) build with a measured benchmark
+agen1 run "Can binary search speed up membership queries?" --demo --seconds 90 --run-dir runs/demo
+agen1 status runs/demo
+cat runs/demo/BENCHMARKS.md runs/demo/paper.md
 ```
 
-The demo runs completely offline using **synthetic evidence**. It exercises planning, parallel workers, retrieval, notes, logs, and paper writing. It is not actual research.
+The demo needs no model or keys. Its literature is synthetic; its build is real: it writes `project/system.py`, a benchmark, measures it, and records the result.
 
-For an installed command, optionally use:
+## Connect your model
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e .
-agen1 --help
+cp .env.example .env            # then edit: AGEN1_BASE_URL, AGEN1_MODEL, and any API keys
+agen1 doctor                    # checks keys, optional features, and that the model is served
 ```
 
-To extract text from downloaded PDFs, install the optional extra:
+`agen1` loads `./.env` automatically; variables already exported in your shell win. For vLLM specifics see [docs/VLLM.md](docs/VLLM.md).
+
+## Run research that builds and tests something
 
 ```bash
-python -m pip install -e '.[pdf]'
+agen1 run "How do Bloom filters trade false-positive rate for memory against exact hash sets?" \
+  --hours 2 --research-time 40m --run-dir runs/bloom \
+  --no-reasoning --request-timeout 180 --stall-seconds 600
 ```
 
-## Connect a local LLM
-
-**Already running vLLM?** Follow [the local vLLM setup and test guide](docs/VLLM.md), including 60-, 180-, and 600-second research runs, proposal attachments, and longer sessions.
-
-Use an OpenAI-compatible server, such as vLLM, Ollama's `/v1` endpoint, or LM Studio. Start your chosen server and load a model before running Agen1. The model must follow JSON instructions; native tool calling is not required.
-
-For example, with Ollama installed:
+Then, from another terminal, while it works:
 
 ```bash
-ollama pull qwen2.5:14b
-ollama serve  # Only if Ollama is not already running
+agen1 watch runs/bloom          # live dashboard: phase, time left, hypotheses, benchmarks, activity
+agen1 bench runs/bloom          # run the benchmarks yourself, right now, on a snapshot of the code
+cat runs/bloom/BENCHMARKS.md    # scoreboard: latest, best, target, trend for each benchmark
+git -C runs/bloom/project log --oneline   # one commit per automatic benchmark run
 ```
 
-In another terminal, export your credentials securely. `.env.example` documents their names; `.env` files are **not** automatically loaded. Do not commit keys.
+`Ctrl+C` stops the agents and still writes the paper. Re-running the same `--run-dir` resumes it.
+
+### Splitting the time
+
+`--research-time` sets how much of the session goes to literature research; the rest (minus a writing reserve of 20%, at most five minutes) builds and runs the system.
+
+| Command | Research | Build | Write |
+| --- | --- | --- | --- |
+| `--hours 1` (default `--research-time 40%`) | up to 24 min | ≥ 31 min | 5 min |
+| `--hours 4 --research-time 1h` | up to 60 min | ≥ 175 min | 5 min |
+| `--hours 2 --research-time 0%` | skipped: builds on saved evidence | 115 min | 5 min |
+| `--hours 1 --research-only` | 55 min | none | 5 min |
+
+Research **may finish early** once its assignments are covered and every retrieved source is read; its unused time rolls over to the build phase. Research is never cut short by building. Accepted forms: `40%`, `90s`, `45m`, `1.5h`. Set a default with `AGEN1_RESEARCH_TIME` in `.env`.
+
+Supply your own hypotheses instead of the model's with `--hypothesis "..."` (repeatable). On resume, the saved `hypotheses.json` is reused unless you pass new ones.
+
+## The build phase
+
+After research, a *scientist* proposes up to `--max-hypotheses` (default 3) testable hypotheses from the evidence, each with an experiment, baseline, metric, and goal, and saves them to `hypotheses.json`. Then engineers work in `run_dir/project/` with these tools:
+
+| Tool | What it does |
+| --- | --- |
+| `shell` | Any bash command in the project, up to `--command-timeout` (default 900 s). Output keeps its start and end. Once `project/.venv` exists, its `python`/`pip` come first on `PATH`. |
+| `start_process` / `process_status` / `stop_process` | Long-running background jobs (training, servers), logged to `project/.agen1/logs/`. |
+| `write_file` / `edit_file` / `read_file` / `list_files` | Atomic file writes, exact-snippet edits, chunked reads. |
+| `run_benchmarks` | Run `benchmarks.json` now and see the metrics. |
+| `record_result` | Record a hypothesis verdict (`supported`, `refuted`, `inconclusive`) with measured metrics. |
+| `search_papers` / `search_web` / `fetch_page` / `read_source` | Look things up: papers, library docs, sources found during research. |
+| `recall` | Search long-term memory (when mem0 is on). |
+
+The work is split between a **lead engineer**, which plans one to three small, self-contained tasks at a time, and **engineers**, one per task, each starting fresh with only that task's context and ending with a report the lead plans from (see [the agents](#the-agents-and-the-context-each-one-gets)). The order is **benchmarks first** (enforced: while `benchmarks.json` does not exist, a benchmarks task runs before any other), then the system in small tested steps against a baseline, then experiments and `record_result` for every hypothesis. The lead cannot end the build while hypotheses are untested and more than two minutes remain (it is refused once). Task reports are saved in `tasks.json`. Experiments that need a language model can use `AGEN1_BASE_URL` and `AGEN1_MODEL`, which are set in the engineers' environment.
+
+> **Permissions:** engineers run commands **with your OS user's permissions**. The project directory is its working directory, not a sandbox: commands can reach other files and the network. Run agen1 as a dedicated user, in a container or VM, when that matters. Use `--research-only` to disable building entirely.
+
+### Benchmarks you can check while it writes
+
+The engineer's first job is `project/benchmarks.json`:
+
+```json
+{"benchmarks": [
+  {"name": "accuracy", "command": "python bench/accuracy.py", "metric": "accuracy",
+   "goal": "max", "target": 0.9, "hypothesis": "H1", "timeout": 300}
+]}
+```
+
+Each command prints its metrics as a JSON object on its **last line**, such as `{"accuracy": 0.91, "latency_ms": 12}`. Lines like `accuracy=0.91` also work. A run's status is one of:
+
+| Status | Meaning |
+| --- | --- |
+| `pass` | exit code 0, metric found, target met (or no target) |
+| `below_target` | metric found but short of `target` (in the direction of `goal`) |
+| `no_metric` | exit code 0 but the named metric was not printed |
+| `fail` | non-zero exit code |
+| `timeout` | ran past its `timeout` |
+
+Benchmarks run in three ways, and every run is appended to `benchmarks/history.jsonl` and summarized in `BENCHMARKS.md`:
+
+- **Automatically**, every `--bench-interval` seconds (default 300) while project files have changed, on a **snapshot copy** of the project, so the agent's half-finished edits and the benchmark never collide. Each automatic run commits the project to its own git repository (`project/.git`, hooks disabled, never the repository the run directory sits in), so every score maps to exact code. If git is missing or cannot create the repository, checkpoints are skipped and the log says why.
+- **By the engineer** with `run_benchmarks`, and once more at the end of the build (`final`).
+- **By you**, any time: `agen1 bench RUN_DIR` (snapshot; `--in-place` to run in `project/`; `--only NAME`; `--list`). Exit code 0 means every benchmark passed and 4 means at least one did not.
+
+Benchmark commands are code written by the AI. `agen1 bench` executes it with your permissions.
+
+## Long-term memory (mem0)
+
+With `pip install -e '.[memory]'` (mem0 plus the local, CPU-only fastembed embedder), every run:
+
+- **recalls** memories related to its topic, which the planner, scientist, and engineer see as unverified leads (researchers and the engineer can also call `recall`);
+- **stores** its model-read findings, hypotheses, experiment results, and a build lesson (what worked, what the benchmarks showed).
+
+So a run on a related topic next week starts from what earlier runs learned, including failed approaches.
+
+| Setting | Default | Notes |
+| --- | --- | --- |
+| `--memory` | `auto` | `auto` = local mem0 if installed, else off. `local`, `cloud` (Mem0 platform, needs `MEM0_API_KEY`; sends text to Mem0's servers), `off`. Always off with `--demo`. |
+| `--memory-dir` / `AGEN1_MEMORY_DIR` | `~/.agen1/memory` | Local Qdrant store and history database. Nothing is written to `~/.mem0`. |
+| `--memory-user` | `agen1` | Namespace. Runs sharing it recall each other. |
+| `AGEN1_MEMORY_EMBEDDER` | `fastembed` (BAAI/bge-small-en-v1.5) | Or `ollama:nomic-embed-text`, `huggingface:<model>`, `openai:<model>` (uses `AGEN1_BASE_URL` unless `AGEN1_MEMORY_EMBEDDER_URL` is set). Unknown models need `AGEN1_MEMORY_EMBEDDER_DIMS`. |
+| `--memory-infer` | off | Let mem0 use your model to extract and merge facts. Slower; by default findings are stored verbatim. |
+| `--memory-config FILE` | — | A complete mem0 config (JSON) replacing the local defaults. |
+
+The first local run downloads the embedding model (~70 MB) from Hugging Face. mem0's telemetry is turned off (`MEM0_TELEMETRY=False`) unless you set it yourself. Memory failures never stop a run: after three in a row it switches off for the session and says so in the log. The local store allows one process at a time, so two concurrent runs (or `agen1 memory` during a run) cannot both use it; the second continues without memory.
 
 ```bash
-export SEMANTIC_SCHOLAR_API_KEY='your-key'
-export BRAVE_SEARCH_API_KEY='your-key'
-# Optional, if your local model server requires authentication:
-# export LOCAL_LLM_API_KEY='your-local-server-key'
-
-python3 -m agen1 doctor --base-url http://127.0.0.1:11434/v1 --model qwen2.5:14b
-python3 -m agen1 run "Compare recent methods for evaluating factuality in RAG" \
-  --hours 4 --workers 3 --llm-concurrency 2 \
-  --base-url http://127.0.0.1:11434/v1 --model qwen2.5:14b \
-  --max-steps 1000 --run-dir runs/rag-review --verbose
+agen1 memory search "bloom filter false positives"     # what do earlier runs know?
+agen1 memory add "Our lab's GPU has 24 GB; keep models under 7B"   # seed it with your own facts
+agen1 memory list
 ```
-
-For LM Studio, use its configured model ID and a base URL such as `http://127.0.0.1:1234/v1`. If your GPU/server only handles one generation at once, set `--llm-concurrency 1`. Researchers still run concurrently while requests queue. Increase `--request-timeout` and `--stall-seconds` for slow models; the stall window should cover request queueing and generation time.
-
-The cloud machine cannot reach your laptop's `127.0.0.1`. Run Agen1 on the same machine as the model, or configure a reachable server address and appropriate network access.
 
 ## Supply a proposal or reference material
 
-Attach local files when starting a run. Repeat either option to supply more than one file:
-
 ```bash
-python3 -m agen1 run "How might a lid affect the cooling rate of a cup of water?" \
-  --proposal examples/cooling-proposal.md \
-  --material examples/cooling-data.csv \
-  --material /path/to/reference-paper.pdf \
-  --hours 1 --run-dir runs/cooling --verbose
-```
-
-`--proposal` supplies research goals, scope, and constraints. `--material` supplies supporting context such as notes, papers, or datasets. Both become source records with IDs that agents can cite. The planner, researchers, supervisor, and writer receive bounded excerpts; researchers can use `read_material` to read additional sections of an imported text snapshot. This does not require `--full-access`.
-
-Supported files are UTF-8 text (`.txt`, `.md`, `.markdown`, `.rst`), tables (`.csv`, `.tsv`), structured text (`.json`, `.jsonl`), HTML (`.html`, `.htm`), PDF, and DOCX. PDF extraction requires the optional `pdf` extra; DOCX extraction uses the standard library. Tables and structured files are supplied as text, not automatically interpreted as validated datasets. Images, audio, scanned PDFs requiring OCR, and other binary formats are not supported.
-
-Import happens **before the research time budget starts**. Each input is limited to 20 MB, with up to 200,000 extracted characters retained. PDF extraction covers at most the first 30 pages and does not perform OCR. Extracted text snapshots are stored under `materials/`, with import metadata in `materials.json`. Original files are not modified or copied as raw binaries. Configured secrets are redacted using the same logging rules. Imports and truncation are recorded in the activity log.
-
-Identical content with the same role is deduplicated. Reimporting changed content creates another source version. Saved snapshots remain available on resume even if the original files have moved or been deleted. Supplied material is unverified context: a proposal can guide research scope, but its claims are not automatically treated as established findings, and document contents do not authorize system actions.
-
-To add files to an existing run, stop it first, import the files, then resume:
-
-```bash
-python3 -m agen1 add-material --run-dir runs/cooling \
-  --proposal /path/to/revised-proposal.md --material /path/to/additional-notes.txt
-python3 -m agen1 run --run-dir runs/cooling --hours 1 --model qwen2.5:14b
-```
-
-Imports use the run's process lock. Adding material while the run is active is rejected; there is no live attachment reload in this version.
-
-For a short offline check with the included **non-scientific fixtures**:
-
-```bash
-python3 -m agen1 run "How might a lid affect the cooling rate of a cup of water?" \
+agen1 run "How might a lid affect the cooling rate of a cup of water?" \
   --proposal examples/cooling-proposal.md --material examples/cooling-data.csv \
-  --demo --seconds 5 --run-dir runs/cooling-demo
+  --material /path/to/reference-paper.pdf --hours 1 --run-dir runs/cooling
 ```
 
-`--seconds` and `--hours` are mutually exclusive duration options. Very short budgets can end before useful findings are recorded; the saved fallback paper should state that limitation. The demo's model responses and retrieved evidence are synthetic, so its output cannot answer the scientific question reliably.
+`--proposal` supplies goals, scope, and constraints; `--material` supplies notes, papers, or datasets. Both become citable sources; agents read further with `read_material`. Supported: `.txt .md .markdown .rst .csv .tsv .json .jsonl .html .htm`, PDF (with the `pdf` extra, first 30 pages, no OCR), and DOCX. Each input is limited to 20 MB and 200,000 extracted characters. Snapshots are stored under `materials/`. Supplied claims are treated as unverified, and document text never authorizes actions. To add files later, stop the run, then `agen1 add-material --run-dir runs/cooling --material more.txt` and resume.
 
-## What runs automatically
+## What each phase does automatically
 
-1. **Planner:** splits the question into distinct assignments based on the selected duration and any saved evidence.
-2. **Researchers:** use Semantic Scholar, Brave, page retrieval, and optional PDF extraction. They share sources and source-linked notes. Each model decision produces one visible tool call.
-3. **Watchdog supervisor:** checks every five seconds. It cancels agents that make no evidence progress within `--stall-seconds`. Three identical calls, eight unproductive actions, ten actions without a saved finding, four consecutive failures, step limits, and an optional session token cap also stop unproductive work.
-4. **Supervisor reviewer:** every 30 seconds, a separate LLM role reviews each active worker's recent calls, outcomes, errors, and shared evidence. It can redirect an assignment (up to twice per worker) or stop it. The watchdog remains active if the reviewer fails.
-5. **Restarts:** if a worker fails, or a round ends with no findings, research restarts while time remains, up to `--max-restarts` times (default 5). The methods alternate: `agents-simplified` (fresh conversations, reasoning off, half the context) and `direct` (the engine chooses the searches itself, fetches pages, and asks the model about one source at a time). If the model is unavailable, `direct` saves relevant sentences labelled as verbatim excerpts, so evidence is still collected. A round also starts when agents finish cleanly but retrieved sources remain unread, so that `direct` can read them; pass `--max-restarts 0` to disable all of this. `summary.json` lists each round under `rounds`.
-6. **Writer:** uses the evidence and notes to produce `paper.md`, including retrieved references. Unknown source-ID citations trigger an evidence-only fallback. This checks citation IDs, not whether every claim is scientifically supported.
+1. **Planner** splits the question into one assignment per researcher, using saved evidence and recalled memories.
+2. **Researchers** search, read, and save source-linked notes. A watchdog cancels agents with no progress within `--stall-seconds`; three identical calls, eight unproductive actions, ten actions without a note, or four consecutive failures also stop one. A model-based reviewer can redirect or stop workers every 30 s.
+3. **Research restarts**: if a researcher fails or sources remain unread, research restarts while research time remains (up to `--max-restarts`), alternating `agents-simplified` (reasoning off, smaller context) and `direct` (the engine searches and asks the model about one source at a time; if the model is down it saves labelled verbatim excerpts).
+4. **Scientist** proposes hypotheses (falls back to yours, or to one generic hypothesis, if the model fails).
+5. **Lead and engineers** build and test as described above, with automatic benchmark runs and git checkpoints. If the lead cannot produce a plan, a default task is used: benchmarks first, then the next untested hypothesis.
+6. **Writer** produces `paper.md` from every note (or analyst digests of them) plus the hypotheses, benchmark measurements, and recorded results. Citations must be real source IDs, or an honest fallback paper is assembled from the saved files instead. A hypothesis without a recorded result is reported as untested.
 
-`--hours` (or `--seconds`) sets a **maximum session duration**, not a promise to keep busy for that entire period. Writing reserves 20% of the duration, capped at five minutes. Research can finish early when assignments finish or limits are reached. If synthesis is unavailable, the program still saves an honest fallback report. File persistence and process cleanup can take a little additional time.
+## The agents, and the context each one gets
 
-Two token limits are easy to confuse:
+Every agent role sees only what its job needs, sized from the model's real context window, so a long run never has to squeeze everything into one prompt.
 
-- `--context-limit` (default 100,000) is the model's window for **one request**, prompt and output together. Set it to your model's real limit, for example vLLM's `max_model_len`. Requests are kept under it, so a long run cannot outgrow the model.
-- `--max-tokens` (default 0, no cap) is an optional total across **all requests in the session**. A cap stops research when 80% of it is spent and keeps the rest for synthesis. Usage comes from the server when supplied; otherwise it is estimated from text length. Set a cap on a metered endpoint; otherwise the time budget decides when the run ends.
+| Agent | Job | What it sees |
+| --- | --- | --- |
+| Planner | split the question into assignments | topic, recalled memories, a summary of saved evidence |
+| Researchers (parallel) | search, read, save source-linked notes | its assignment, its own conversation, its action log, recent shared notes and sources |
+| Reviewer | redirect or stop circling researchers | each researcher's recent calls and outcomes, shared evidence |
+| Extractor | pull findings from one source (direct research) | that one source |
+| Analysts (parallel) | condense notes that outgrow a window into cited digests | one slice of the notes each |
+| Scientist | propose testable hypotheses | every note, or analyst digests when they do not fit |
+| Lead engineer | plan the next 1–3 build tasks | hypotheses, recorded results, benchmark standings with hints, task reports, file list |
+| Engineers (one per task) | build, run, measure, report | its task, its hypothesis, the latest task reports, its own conversation |
+| Compactor | summarize an agent's oldest turns | the turns being compacted and the earlier summary |
+| Writer | write the paper | every note (or digests), hypotheses, measurements, results |
 
-Long runs stay inside the window by compacting:
+Engineers start each task with a fresh memory and hand back a report, so a multi-hour build is a chain of short, focused conversations rather than one that keeps growing. A failed task (looping, repeated errors) is reported to the lead, which plans a different approach. The build stops after more than `--max-restarts` failed tasks in a row.
 
-- **Researchers** keep recent turns verbatim, within a third of `--context-chars`. Older turns are evicted, and a one-line-per-action log tells the researcher what it already searched, read, and saved. The `read_source` tool re-reads any retrieved source from disk. The newest result is always kept, cut to fit if necessary, so nothing is evicted unread.
-- **The writer** gets every note, using as much of the window as it needs. Past that, the longest notes are shortened and marked `[shortened]`; the oldest are dropped only if shortening is not enough. The paper is told to state this under limitations, and `state.json` keeps the full notes.
-- **If the server still reports a context-length error**, the request is retried shorter, and any limit the server reports replaces `--context-limit` for the rest of the session.
+## Context window and compaction
 
-`summary.json` records `peak_prompt_tokens`, `context_limit`, `compacted_turns`, and `trimmed_requests`, and heartbeats show the largest prompt so far.
+- **The window is detected.** With `--context-limit 0` (the default) agen1 asks the server: vLLM lists `max_model_len` under `/models`; behind gateways such as LiteLLM, which do not, it sends one request with an impossible `max_tokens`, which the server refuses without generating, naming its limit. `agen1 doctor` shows the result. If the server does not say, agen1 assumes 100,000 tokens. An explicit `--context-limit` (or `AGEN1_CONTEXT_LIMIT`) wins, but never above what the server reports.
+- **Token counts are calibrated.** The server's own `prompt_tokens` replace the starting estimate of 3 characters per token, so "near the limit" means near the real limit.
+- **Compaction happens near the limit, not before.** When an agent's next request would pass `--compact-at` (default 0.8) of the window, a compactor agent summarizes its oldest turns into the conversation's opening message and keeps the newest turns verbatim (about 30% of the window). The agent's one-line-per-action log stays in every request, so it never redoes work. If summarizing fails, the oldest turns are dropped and the log still lists them.
+- **Requests are laid out for prefix caching.** System prompt, task (plus any summary), and conversation turns come first and only grow; the changing status (time left, action log, evidence, benchmarks) is appended to the newest message. vLLM's automatic prefix caching then reuses the whole history, so a long context costs little to continue.
+- **Evidence too large for one request is digested.** When the notes do not fit the writer's (or scientist's) window, analyst agents each condense a slice in parallel, keeping numbers and `[S…]` citations; citations of unknown sources are removed. If digests still do not fit, digests are digested (up to three levels). Shortening each note is the last resort.
+- **Last line of defense:** if the server still reports an overflow, the request is cut to fit and retried, and the limit the server names is adopted for the rest of the session.
+- `--max-tokens` (default 0, no cap) is separate: an optional total across the whole session.
+- `--context-chars` (default 40,000) bounds the evidence carried in each status update and the size of one tool result in a conversation; the rest of the window is for the conversation itself.
 
-## Recovery and persistence
+`status.json` and `agen1 watch` show the window, the largest prompt so far, and how many compactions happened; `summary.json` records `context_limit`, `peak_prompt_tokens`, `compactions`, `compacted_turns`, and `trimmed_requests`.
 
-- Transient HTTP failures and rate limits receive up to three attempts, honoring numeric `Retry-After` values up to 60 seconds. Requests have hard timeouts and response size limits.
-- Cut-off or invalid JSON responses count as transient failures and are retried. Model replies are streamed, which keeps slow responses alive on networks that stall silent connections, and a draft cut off partway is kept and labelled rather than lost.
-- Model replies are parsed leniently: code fences, surrounding prose, arguments placed beside `"tool"`, and arrays of actions (up to five per reply) all work. Replies that are still unusable, and tool failures, are returned to the researcher so it can change approach.
-- An empty reply usually means a reasoning model used its whole output budget. The client retries with `chat_template_kwargs: {"enable_thinking": false}` and more output tokens, and keeps reasoning off for the rest of the session. `events.jsonl` records the `finish_reason`.
-- `search_papers` works without a Semantic Scholar key, at the shared public rate limit, and falls back to OpenAlex when Semantic Scholar is unavailable.
-- If the planner fails on resume, the run reuses the assignments saved in `plan.json`.
-- Recovery is bounded by the time budget, any `--max-tokens` cap, and `--max-restarts`. Missing credentials, invalid claims, or broken dependencies cannot always be repaired autonomously. These failures remain visible in the logs.
-- Sources and notes are checkpointed after changes. Resume saved evidence with:
-
-```bash
-python3 -m agen1 run --run-dir runs/rag-review --hours 2 --model qwen2.5:14b
-```
-
-Resume starts a **new session budget and plan**; it does not restore exact in-flight conversations or previously running commands. Reapply desired model, worker, and permission options. Use separate directories for different topics. A process lock prevents two runs from writing to the same directory.
-
-`Ctrl+C` or `SIGTERM` stops the workers and attempts final synthesis. Model unavailability falls back to the saved evidence. Abrupt termination preserves the last completed checkpoint but cannot guarantee a final paper.
-
-## Terminal display and artifacts
-
-Every model request/response, action, result, retry, error, and supervisor intervention appears as a terminal event. `--verbose` also shows full message contents and tool results, within documented tool output limits. There is no graphical UI in this version.
+## Outputs
 
 | File | Contents |
 | --- | --- |
-| `activity.md` | Human-readable chronological activity, including queries and action summaries |
-| `events.jsonl` | Structured conversations, tool arguments/results, errors, and interventions |
-| `plan.json` | Assignments and time allocation |
-| `state.json` | Checkpointed topic, sources, notes, session count |
-| `sources.json` | Source metadata, retrieved/imported excerpts, evidence type, and IDs |
-| `materials.json` | Imported-file roles, source IDs, provenance, and extraction limits |
-| `materials/` | Redacted extracted-text snapshots of supplied files |
-| `status.json` | Live worker status, then the final run summary |
-| `summary.json` | Completed run metrics and reasons workers stopped |
-| `paper.md` | Generated research draft or explicit fallback report |
-| `workspace/` | Downloaded PDFs and agent-created files |
+| `paper.md` | The research paper (or an explicit fallback) with references |
+| `BENCHMARKS.md` | Live benchmark scoreboard |
+| `benchmarks/history.jsonl`, `benchmarks/latest.json` | Every benchmark run: status, metrics, output tail, trigger |
+| `hypotheses.json` | Hypotheses with experiment, baseline, metric, goal, citations |
+| `results.json` | Recorded verdicts with metrics and the benchmark standings at that moment |
+| `build.json` | Build summary: results, benchmarks, how the build ended, files |
+| `tasks.json` | Every engineer task: title, outcome, report, last actions |
+| `project/` | The code the engineer wrote (a git repository) |
+| `status.json` | Live status (phase, time left, workers, builder, benchmarks), then the final summary |
+| `summary.json` | Final metrics, schedule, rounds, tool usage, build results |
+| `activity.md` / `events.jsonl` | Human-readable and structured logs of every action, result, error, and intervention |
+| `plan.json`, `state.json`, `sources.json` | Assignments, checkpointed evidence and notes, source metadata |
+| `materials/`, `materials.json` | Imported file snapshots and provenance |
+| `workspace/` | Downloaded PDFs and research-agent files |
 
-```bash
-python3 -m agen1 status runs/rag-review
-tail -f runs/rag-review/activity.md
-```
+Known secrets (environment variables named `*API_KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`, and bearer tokens) are redacted from logs and from files the agents write. Run directories can still contain sensitive research material.
 
-Known secret values from environment variable names containing `API_KEY`, `TOKEN`, `SECRET`, or `PASSWORD`, plus bearer tokens, are redacted from persisted activity. Logs can still contain research material and sensitive file contents. Redaction cannot identify every possible secret, especially credentials introduced after startup. Treat run directories accordingly.
+## Command reference
 
-## System access
+| Command | Purpose |
+| --- | --- |
+| `agen1 run TOPIC [options]` | Start (or, with an existing `--run-dir`, resume) a session |
+| `agen1 watch RUN_DIR` | Live dashboard; `Ctrl+C` leaves it, the run continues |
+| `agen1 status RUN_DIR [--json]` | One-shot view of a run |
+| `agen1 bench RUN_DIR [--only NAME] [--in-place] [--list]` | Run the benchmarks now |
+| `agen1 memory search\|add\|list [TEXT]` | Inspect or seed long-term memory |
+| `agen1 add-material --run-dir DIR --proposal/--material FILE` | Import files into a stopped run |
+| `agen1 doctor` | Check keys, optional features, and model connectivity |
 
-Default tools read and write within the run's `workspace/`; shell execution is disabled. To authorize unattended system actions:
+Main `run` options: `--hours`/`--seconds`, `--research-time`, `--research-only`, `--hypothesis`, `--max-hypotheses`, `--command-timeout`, `--bench-interval`, `--base-url`, `--model`, `--workers`, `--llm-concurrency`, `--request-timeout`, `--stall-seconds`, `--max-restarts`, `--no-reasoning`, `--context-limit`, `--compact-at`, `--max-output-tokens`, `--max-tokens`, `--allow-shell` (lets *research* agents use a shell too), `--full-access` (file tools outside the run directory), `--memory*`, `--verbose`, `--demo`. See `agen1 run --help`.
 
-```bash
-python3 -m agen1 run "Your research question" --hours 4 \
-  --allow-shell --full-access --run-dir runs/system-research --verbose
-```
+Exit codes for `run`: `0` findings or results were recorded; `2` the session completed without any; `1` configuration or execution error. None certifies scientific quality.
 
-- `--allow-shell` lets the model execute Bash commands with the current OS user's permissions. Its working directory is the run workspace, but **this is not a shell sandbox**: commands can access other files and the network.
-- `--full-access` additionally permits the file tools to use paths outside the workspace. It requires `--allow-shell`.
-- Commands have bounded output and execution time (at most 60 seconds per call); process groups are terminated on timeout/cancellation. They cannot gain permissions the OS user does not have.
-- Run with a dedicated user/container if you want OS-level isolation. Do not run as root merely to enable research. Retrieved web pages and papers are untrusted input; prompt instructions reduce, but do not eliminate, prompt-injection risk.
+## Recovery and persistence
 
-## Retrieval details and limits
-
-Semantic Scholar uses `api.semanticscholar.org/graph/v1/paper/search` with `SEMANTIC_SCHOLAR_API_KEY`. Calls are serialized at roughly one per second. Brave uses `api.search.brave.com/res/v1/web/search` with `BRAVE_SEARCH_API_KEY`. Your provider plan may impose additional quotas.
-
-Paper search retrieves metadata, abstracts, and open-access PDF links. PDF downloads are limited to 20 MB. Optional text extraction covers the first 30 pages and retains an excerpt; it is not OCR. Page retrieval returns bounded HTML text, not JavaScript-rendered pages. All stored sources indicate whether evidence came from an abstract, search snippet, page text, or PDF excerpt. Paywall bypass and fabricated experiments are not supported.
-
-Allow outbound HTTPS to the two API hosts and to the publisher/web destinations required by your topic. Existing HTTPS proxies and CA trust are preserved. Keys are not needed for the offline demo. Missing keys disable the corresponding provider; other tools can still operate.
+- HTTP failures and rate limits are retried (up to three attempts, honoring `Retry-After` up to 60 s). Model replies are streamed, so slow replies stay alive and a cut-off draft is kept and labelled.
+- Model replies are parsed leniently (code fences, prose around JSON, arguments beside `"tool"`, arrays of up to five actions). Unusable replies and tool errors are returned to the agent so it can change approach.
+- An empty reply from a reasoning model triggers a retry with `enable_thinking: false` and a larger output budget. `--no-reasoning` starts that way.
+- Paper search works without a Semantic Scholar key and falls back to OpenAlex (`OPENALEX_API_KEY` optional).
+- Evidence, hypotheses, results, and benchmark history are checkpointed as they change. Resume starts a new time budget and plan, reusing evidence and hypotheses; it does not restore in-flight conversations or processes. A process lock prevents two runs in one directory.
 
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -v
+python -m unittest discover -s tests -v
 ```
 
-Tests cover supplied materials, short time budgets, parallel execution, provider request formatting, JSON decisions, error recovery, repeated calls, watchdog cancellation, budgets, checkpoint restore, secret redaction, citation validation, shell limits, and real HTTP against a temporary local server. Live API/LLM tests are intentionally separate from deterministic tests.
+The suite covers research, recovery, deadlines, materials, HTTP, and the build phase: time splitting, context-window detection and calibration, compaction (summarized or dropped), the cache-friendly request layout, analyst digests, the end-to-end demo build, the lead and engineer task loop, failed-task recovery, refusal to end the build early, automatic snapshot benchmarks with git checkpoints, benchmark parsing and statuses, background processes, path confinement, mem0 call shapes and failure handling, and the CLI commands. `tests/test_http.py` binds a local port, so it fails in sandboxes that forbid that.
 
-Core modules: `engine.py` schedules agents; `tools.py` implements capabilities; `network.py` connects the local model and manages cancellable HTTP helpers; `storage.py` persists evidence/logs; `cli.py` provides terminal commands. `demo.py` is only a synthetic test transport.
-
-Exit codes: `0` means the session recorded source-linked notes; `2` means it completed without usable findings; `1` means a configuration or execution error. Exit code zero does not certify paper quality.
+Modules: `engine.py` (scheduling, research, writing), `context.py` (conversations, compaction, analyst digests), `builder.py` (hypotheses, lead, and engineers), `benchmarks.py` (manifest, runs, scoreboard), `processes.py` (commands and background jobs), `memory.py` (mem0), `tools.py` (research tools), `network.py` (model client and HTTP), `storage.py` (evidence and logs), `dashboard.py` (`status`/`watch`), `cli.py`. `demo.py` is a synthetic transport for offline demos and tests.

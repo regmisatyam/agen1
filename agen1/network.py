@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 import json
 import os
 import re
@@ -52,9 +53,13 @@ class HTTP:
             raise HTTPError(f"Invalid JSON from {urlsplit(url).hostname}: {e}", True) from e
 
 
-# Servers word this differently; vLLM says "maximum context length is N tokens".
+# Servers word this differently; vLLM says "maximum context length is N tokens", and newer
+# vLLM behind LiteLLM says "max_tokens=... cannot be greater than max_model_len=max_total_tokens=N".
 OVERFLOW = re.compile(r"context.{0,20}(length|size|window)|max_model_len|reduce the length|too many tokens|prompt is too long", re.I)
-REPORTED_LIMIT = re.compile(r"maximum context length is (\d+)", re.I)
+REPORTED_LIMIT = re.compile(r"(?:max_model_len(?:\s*=\s*[A-Za-z_]+)*\s*[=:]?\s*|context (?:length|window)\D{0,12}?)(\d{3,})", re.I)
+# Used when neither the user nor the server says how large the window is.
+DEFAULT_CONTEXT_LIMIT = 100_000
+MODEL_LIMIT_KEYS = ("max_model_len", "context_length", "max_context_length", "context_window")
 REPORTED_PROMPT = re.compile(r"(\d+)(?: in the messages| input tokens)", re.I)
 # Stay a little under the window: token counts here are estimates.
 WINDOW_USE = .95
@@ -67,9 +72,12 @@ class LLM:
         self.gate = asyncio.Semaphore(config.llm_concurrency)
         self.tokens = 0
         self.reserved = 0
-        self.context_limit = config.context_limit
-        # Cautious, because JSON, URLs, and IDs tokenize worse than prose.
+        # 0 means "detect": detect_context_limit() replaces this before the run starts.
+        self.context_limit = config.context_limit or DEFAULT_CONTEXT_LIMIT
+        # Cautious, because JSON, URLs, and IDs tokenize worse than prose. Replaced by what
+        # the server's own token counts show (see observe).
         self.chars_per_token = 3.0
+        self.ratios = deque(maxlen=20)
         self.peak_prompt_tokens = 0
         self.trims = 0
         # Reasoning models can spend the whole output budget before answering.
@@ -121,6 +129,43 @@ class LLM:
         self.journal.event(agent, "compaction", f"Cut {before - cut} prompt characters to fit the {self.context_limit}-token window")
         return fitted
 
+    def headers(self):
+        return {"Content-Type": "application/json", **({"Authorization": "Bearer " + os.environ["LOCAL_LLM_API_KEY"]} if os.getenv("LOCAL_LLM_API_KEY") else {})}
+
+    async def detect_context_limit(self):
+        """The served model's window in tokens, or None if the server will not say.
+
+        vLLM lists max_model_len under /models. Gateways such as LiteLLM do not, but reject
+        an impossible max_tokens before generating anything, naming the limit."""
+        base = self.config.base_url.rstrip("/")
+        try:
+            data = await self.http.json(base + "/models", headers=self.headers())
+            for item in data.get("data", []):
+                if item.get("id") == self.config.model:
+                    for key in MODEL_LIMIT_KEYS:
+                        if isinstance(item.get(key), int) and item[key] > 0:
+                            return item[key]
+        except Exception:
+            pass
+        try:
+            await self.http.json(base + "/chat/completions", headers=self.headers(), body={
+                "model": self.config.model, "messages": [{"role": "user", "content": "Reply OK."}], "max_tokens": 10 ** 9, "stream": False})
+        except HTTPError as error:
+            if limit := REPORTED_LIMIT.search(str(error)):
+                return int(limit[1])
+        except Exception:
+            pass
+        return None
+
+    def observe(self, messages, prompt_used):
+        """Learn this model's characters per token from the server's own counts, so that
+        "near the limit" means near the real limit. The lowest recent ratio, less 5%, is used."""
+        chars = sum(len(m["content"]) for m in messages)
+        if chars < 4000 or not prompt_used or prompt_used <= 0:
+            return
+        self.ratios.append(chars / prompt_used)
+        self.chars_per_token = max(1.0, min(4.5, .95 * min(self.ratios)))
+
     def tighten(self, error, messages, output_tokens):
         """The server measured this prompt; trust that over the estimate from now on."""
         text = str(error)
@@ -128,6 +173,7 @@ class LLM:
             self.context_limit = min(self.context_limit, int(limit[1]))
         if measured := REPORTED_PROMPT.search(text):
             ratio = sum(len(m["content"]) for m in messages) / max(1, int(measured[1]))
+            self.ratios.append(ratio)
             self.chars_per_token = max(1, min(self.chars_per_token, ratio))
         else:
             # The size is unknown, so assume this request has to shrink by a quarter.
@@ -161,9 +207,7 @@ class LLM:
             if self.disable_thinking and self.template_kwargs_supported:
                 body["chat_template_kwargs"] = {"enable_thinking": False}
             try:
-                data = await self.http.json(self.config.base_url.rstrip("/") + "/chat/completions",
-                    headers={"Content-Type": "application/json", **({"Authorization": "Bearer " + os.environ["LOCAL_LLM_API_KEY"]} if os.getenv("LOCAL_LLM_API_KEY") else {})},
-                    body=body)
+                data = await self.http.json(self.config.base_url.rstrip("/") + "/chat/completions", headers=self.headers(), body=body)
             except HTTPError as e:
                 self.journal.event(agent, "retry", str(e), attempt=attempt + 1)
                 # An overlong prompt is also an HTTP 400, and removing request features
@@ -198,7 +242,10 @@ class LLM:
             # Rejected replies still consumed server tokens, so count them too.
             self.tokens += int(usage) if isinstance(usage, (int, float)) and usage > 0 else sum(len(m["content"]) for m in messages) // 4 + len(content) // 4
             prompt_used = (data.get("usage") or {}).get("prompt_tokens")
-            self.peak_prompt_tokens = max(self.peak_prompt_tokens, int(prompt_used) if isinstance(prompt_used, (int, float)) and prompt_used > 0 else self.prompt_tokens(messages))
+            measured = isinstance(prompt_used, (int, float)) and prompt_used > 0
+            self.peak_prompt_tokens = max(self.peak_prompt_tokens, int(prompt_used) if measured else self.prompt_tokens(messages))
+            if measured:
+                self.observe(messages, prompt_used)
             if content and finish_reason == "interrupted" and attempt < 2:
                 partial = max(partial, content, key=len)
                 self.journal.event(agent, "retry", f"Reply was cut off after {len(content)} characters", attempt=attempt + 1)

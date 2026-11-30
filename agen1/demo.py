@@ -4,24 +4,129 @@ import json
 import re
 
 
+def reply(content):
+    return {'choices': [{'message': {'content': content}}], 'usage': {'total_tokens': 100}}
+
+
+def scientist(prompt):
+    sid = re.search(r'"(S[0-9a-f]{10})"', prompt)
+    return json.dumps({'hypotheses': [{
+        'statement': 'DEMO: a sorted array with binary search answers membership queries at least twice as fast as a linear scan.',
+        'rationale': 'Synthetic demonstration rationale' + (f' [{sid.group(1)}]' if sid else ''),
+        'citations': [sid.group(1)] if sid else [],
+        'experiment': 'Time 2000 membership queries over 5000 synthetic integers with binary search and with a linear scan.',
+        'baseline': 'linear scan', 'metric': 'speedup', 'goal': 'max', 'target': 2}]})
+
+
+# A tiny, deterministic engineering session: real files, a real benchmark, a measured result.
+SYSTEM = """import bisect
+
+
+def linear_contains(items, value):
+    for item in items:
+        if item == value:
+            return True
+    return False
+
+
+class SortedSet:
+    def __init__(self, items):
+        self.items = sorted(set(items))
+
+    def __contains__(self, value):
+        i = bisect.bisect_left(self.items, value)
+        return i < len(self.items) and self.items[i] == value
+"""
+BENCH = """import json
+import random
+import sys
+import time
+
+sys.path.insert(0, ".")
+from system import SortedSet, linear_contains
+
+random.seed(0)
+items = [random.randrange(100000) for _ in range(5000)]
+queries = [random.randrange(100000) for _ in range(2000)]
+fast_set = SortedSet(items)
+start = time.perf_counter()
+fast = [q in fast_set for q in queries]
+middle = time.perf_counter()
+slow = [linear_contains(items, q) for q in queries]
+end = time.perf_counter()
+print(json.dumps({"speedup": round((end - middle) / max(middle - start, 1e-9), 2), "correct": float(fast == slow)}))
+"""
+MANIFEST = {'benchmarks': [{'name': 'speedup', 'command': 'python3 bench/speed.py', 'metric': 'speedup', 'goal': 'max',
+                            'target': 2, 'hypothesis': 'H1', 'timeout': 60}]}
+
+
+def lead(brief):
+    """Plan one task per untested hypothesis, and end the build after two tasks."""
+    untested = re.search(r'untested: (\[[^\]]*\]|none)', brief)
+    untested = json.loads(untested.group(1)) if untested and untested.group(1) != 'none' else []
+    tasks = len(re.findall(r'^#\d+ \[', brief, re.M))
+    if untested and tasks < 2:
+        return json.dumps({'tasks': [{'title': f'Build and benchmark {untested[0]}', 'hypothesis': untested[0],
+                                      'instructions': 'Write the system and its benchmark, run it, and record the measured result.'}], 'done': False})
+    return json.dumps({'tasks': [], 'done': True, 'reason': 'Demo lead: every hypothesis has a result' if not untested else 'Demo lead: stopping after two tasks'})
+
+
+def engineer(messages):
+    turn = sum(m['role'] == 'assistant' for m in messages)
+    steps = [
+        {'tool': 'write_file', 'args': {'path': 'system.py', 'content': SYSTEM}},
+        {'tool': 'write_file', 'args': {'path': 'bench/speed.py', 'content': BENCH}},
+        {'tool': 'write_file', 'args': {'path': 'benchmarks.json', 'content': json.dumps(MANIFEST, indent=2)}},
+        {'tool': 'run_benchmarks', 'args': {}},
+    ]
+    if turn < len(steps):
+        return json.dumps(steps[turn])
+    if turn == len(steps):
+        measured = re.search(r'"speedup", "status": "\w+", "value": ([0-9.]+)', messages[-1]['content'])
+        speedup = float(measured.group(1)) if measured else None
+        return json.dumps({'tool': 'record_result', 'args': {
+            'hypothesis': 'H1', 'verdict': 'inconclusive' if speedup is None else 'supported' if speedup >= 2 else 'refuted',
+            'summary': 'Synthetic demo: timed 2000 membership queries over 5000 random integers, binary search versus a linear-scan baseline.',
+            'metrics': {} if speedup is None else {'speedup': speedup}}})
+    return json.dumps({'tool': 'finish', 'args': {'reason': 'Offline demonstration build complete'}})
+
+
 class DemoHTTP:
     async def json(self, url, **kwargs):
         await asyncio.sleep(.02)
         if url.endswith('/chat/completions'):
             messages = kwargs['body']['messages']
             system = messages[0]['content']
+            if 'You turn research findings into testable hypotheses' in system:
+                return reply(scientist(messages[1]['content']))
+            if 'You are an engineer in an autonomous research lab' in system:
+                return reply(engineer(messages))
+            if 'You lead the engineering team' in system:
+                return reply(lead(messages[1]['content']))
+            if "You compress an AI agent's working memory" in system:
+                return reply('Demo summary: I worked through my task step by step; the earlier turns are condensed here.')
+            if 'You are a research analyst' in system:
+                cited = re.search(r'\[(S[0-9a-f]{10})\]', messages[1]['content'])
+                return reply('Demo digest: the findings in this part concern the synthetic source' + (f' [{cited.group(1)}].' if cited else '.'))
             if 'You plan literature research' in system:
                 count = int(re.search(r'Workers: (\d+)', messages[1]['content']).group(1))
                 content = json.dumps({'assignments': [f'DEMO: examine synthetic evidence from perspective {i+1}' for i in range(count)]})
             elif 'Write a rigorous' in system:
                 sid = re.search(r'"(S[0-9a-f]{10})"', messages[1]['content']).group(1)
                 content = f'# Offline demonstration paper\n\n## Abstract\nThis is synthetic demonstration data, not real research.\n\n## Method\nAn offline transport supplied a fictional source.\n\n## Findings\nThe demo exercised retrieval and note-taking [{sid}].\n\n## Limitations\nNo scientific conclusions may be drawn.\n\n## Conclusion\nThe workflow executed successfully.'
-                evidence = json.loads(messages[1]['content'].split('Evidence: ', 1)[1])
+                evidence_text, _, experiments_text = messages[1]['content'].split('Evidence: ', 1)[1].partition('\nExperiments: ')
+                evidence = json.loads(evidence_text)
+                if experiments_text:
+                    experiments = json.loads(experiments_text)
+                    content += '\n\n## Results (synthetic demo)\n' + '\n'.join(
+                        f"- {b['name']} ({b.get('hypothesis') or 'no hypothesis'}): {b['status']}, latest {b['latest']}, measured by the engine." for b in experiments['benchmarks_measured_by_engine'])
+                    content += '\n' + '\n'.join(f"- {r['hypothesis']}: {r['verdict']}." for r in experiments['recorded_results'])
                 if evidence.get('materials'):
                     content += '\n\n## Supplied context (unverified)\n' + '\n'.join('- ' + m['title'] + ' [' + m['id'] + ']' for m in evidence['materials'])
             else:
                 turns = sum(m['role'] == 'assistant' for m in messages)
-                context = json.loads(messages[1]['content'].split('Shared evidence:\n', 1)[1])
+                # The status, with the shared evidence, is appended to the newest message.
+                context = json.loads(messages[-1]['content'].split('Shared evidence:\n', 1)[1])
                 supplied = context.get('materials', [])
                 if supplied and turns == 0:
                     content = json.dumps({'tool': 'read_material', 'args': {'source_id': supplied[0]['id']}})

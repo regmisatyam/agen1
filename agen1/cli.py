@@ -2,80 +2,130 @@ import argparse
 from contextlib import contextmanager
 import asyncio
 from datetime import datetime, timezone
+import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import sys
+import time
 
-from .config import Config
+from .benchmarks import Benchmarks, fmt, load_manifest
+from .config import Config, load_env_file
+from .dashboard import read_json, render
 from .materials import import_materials
 from .demo import DemoHTTP
 from .engine import Engine
-from .network import HTTP, LLM
+from .memory import INSTALL_HINT, Memory, memory_dir, open_backend
+from .network import DEFAULT_CONTEXT_LIMIT, HTTP, LLM
 from .storage import Journal, Store
 from .tools import Tools
 
 
+DEFAULT_URL = 'http://127.0.0.1:11434/v1'
+DEFAULT_MODEL = 'qwen2.5:14b'
+
+
 def parser():
-    p = argparse.ArgumentParser(description='Autonomous, local-first multi-agent research')
+    p = argparse.ArgumentParser(prog='agen1', description='Autonomous, local-first research lab: literature research, then code, benchmarks, and a paper')
     commands = p.add_subparsers(dest='command', required=True)
     run = commands.add_parser('run', help='Start or resume a research run')
     run.add_argument('topic', nargs='?', help='Research question; optional when resuming')
     duration = run.add_mutually_exclusive_group()
-    duration.add_argument('--hours', type=float, help='Maximum research duration, including writing (default: 1 hour)')
-    duration.add_argument('--seconds', type=float, help='Set a short duration in seconds, including writing')
+    duration.add_argument('--hours', type=float, help='Maximum session duration, including building and writing (default: 1 hour)')
+    duration.add_argument('--seconds', type=float, help='Set a short duration in seconds, including building and writing')
+    run.add_argument('--research-time', default=os.getenv('AGEN1_RESEARCH_TIME', '40%'),
+                     help='Time for literature research: a share like 40%% or a duration like 45m, 1.5h, 900s. '
+                          'The rest of the session builds and runs the system; unused research time rolls over to building (default: 40%%)')
+    run.add_argument('--research-only', dest='build', action='store_false', help='Skip the build phase: research and write a literature paper only')
+    run.add_argument('--hypothesis', dest='hypotheses', action='append', default=[], help='Your own hypothesis to build and test; repeat for several. Otherwise the model proposes them')
+    run.add_argument('--max-hypotheses', type=int, default=3, help='Most hypotheses the model may propose (default: 3)')
+    run.add_argument('--command-timeout', type=float, default=900, help='Longest single build shell command in seconds; background processes are unlimited (default: 900)')
+    run.add_argument('--bench-interval', type=float, default=300, help='Seconds between automatic benchmark runs while the builder works (default: 300)')
     run.add_argument('--proposal', type=Path, action='append', default=[], help='Research proposal file; repeat for multiple proposals')
     run.add_argument('--material', type=Path, action='append', default=[], help='Supporting material file; repeat for multiple files')
     run.add_argument('--run-dir', type=Path, help='Persistent output directory; existing evidence is resumed')
-    run.add_argument(
-    '--base-url',
-    default=os.getenv('AGEN1_BASE_URL', 'http://127.0.0.1:11434/v1'),
-    help='LLM API base URL (defaults to AGEN1_BASE_URL environment variable)',
-    )
-
-    run.add_argument(
-    '--model',
-    default=os.getenv('AGEN1_MODEL', 'qwen2.5:14b'),
-    help='LLM model (defaults to AGEN1_MODEL environment variable)'
-    )
+    run.add_argument('--base-url', default=os.getenv('AGEN1_BASE_URL', DEFAULT_URL), help='LLM API base URL (env: AGEN1_BASE_URL)')
+    run.add_argument('--model', default=os.getenv('AGEN1_MODEL', DEFAULT_MODEL), help='LLM model ID (env: AGEN1_MODEL)')
     run.add_argument('--workers', type=int, default=3)
     run.add_argument('--llm-concurrency', type=int, default=2)
     run.add_argument('--request-timeout', type=float, default=60)
-    run.add_argument('--max-steps', type=int, default=500, help='Per-worker action limit')
+    run.add_argument('--max-steps', type=int, default=500, help='Per-agent action limit')
     run.add_argument('--max-tokens', type=int, default=0, help='Optional cap on LLM tokens across the whole session; 0 (default) leaves the time budget in charge')
-    run.add_argument('--context-limit', type=int, default=100000, help="The model's token window for one request, prompt and output together; requests are compacted to fit")
+    run.add_argument('--context-limit', type=int, default=os.getenv('AGEN1_CONTEXT_LIMIT') or '0',
+                     help="The model's token window for one request, prompt and output together (env: AGEN1_CONTEXT_LIMIT). "
+                          "Default 0 asks the server, falling back to 100000")
+    run.add_argument('--compact-at', type=float, default=os.getenv('AGEN1_COMPACT_AT') or '0.8',
+                     help="Compact an agent's conversation when a request would pass this share of the window (default: 0.8)")
     run.add_argument('--max-output-tokens', type=int, default=2048)
-    run.add_argument('--context-chars', type=int, default=40000, help='Soft character budget for the evidence and history in each researcher request')
+    run.add_argument('--context-chars', type=int, default=40000, help='Soft character budget for the evidence and history in each agent request')
     run.add_argument('--stall-seconds', type=float, default=180)
-    run.add_argument('--max-restarts', type=int, default=5, help='Recovery rounds, each using a different method, after workers fail or no findings are recorded')
+    run.add_argument('--max-restarts', type=int, default=5, help='Recovery rounds for failed researchers and for a failed builder')
     run.add_argument('--no-reasoning', action='store_true', help='Ask the server to skip model reasoning from the start (chat_template_kwargs enable_thinking=false)')
-    run.add_argument('--allow-shell', action='store_true', help='Allow autonomous shell commands with your OS permissions (not sandboxed)')
-    run.add_argument('--full-access', action='store_true', help='Also allow file tools outside the run workspace; requires --allow-shell')
+    run.add_argument('--allow-shell', action='store_true', help='Also let research agents run shell commands (the builder always can)')
+    run.add_argument('--full-access', action='store_true', help='Allow file tools outside the run directory')
+    run.add_argument('--memory', choices=('auto', 'local', 'cloud', 'off'), default=os.getenv('AGEN1_MEMORY', 'auto'),
+                     help='Long-term memory with mem0: auto uses local mem0 when installed; cloud uses MEM0_API_KEY (default: auto)')
+    run.add_argument('--memory-dir', type=Path, default=None, help='Local memory store (env: AGEN1_MEMORY_DIR; default: ~/.agen1/memory)')
+    run.add_argument('--memory-user', default=os.getenv('AGEN1_MEMORY_USER', 'agen1'), help='Memory namespace; runs sharing it recall each other (default: agen1)')
+    run.add_argument('--memory-infer', action='store_true', help='Let mem0 use the model to extract and merge facts (slower; default stores findings verbatim)')
+    run.add_argument('--memory-config', type=Path, default=None, help='JSON file with a full mem0 configuration, replacing the local defaults')
     run.add_argument('--verbose', action='store_true', help='Display full conversations and tool results in terminal')
     run.add_argument('--demo', action='store_true', help='Offline synthetic demonstration; no LLM or API keys required')
     add = commands.add_parser('add-material', help='Import context into an existing stopped run')
     add.add_argument('--run-dir', type=Path, required=True)
     add.add_argument('--proposal', type=Path, action='append', default=[])
     add.add_argument('--material', type=Path, action='append', default=[])
-    status = commands.add_parser('status', help='Read saved progress and run summary')
+    status = commands.add_parser('status', help='Show a run: phase, evidence, hypotheses, benchmarks, recent activity')
     status.add_argument('run_dir', type=Path)
-    doctor = commands.add_parser('doctor', help='Check configuration and local model connectivity')
-    doctor.add_argument('--base-url', default=os.getenv('AGEN1_BASE_URL', 'http://127.0.0.1:11434/v1'))
-    doctor.add_argument('--model', default=os.getenv('AGEN1_MODEL', 'qwen2.5:14b'))
+    status.add_argument('--json', action='store_true', help='Print the raw summary/status/plan JSON instead')
+    watch = commands.add_parser('watch', help='Live dashboard of a run in progress (Ctrl+C to leave; the run keeps going)')
+    watch.add_argument('run_dir', type=Path)
+    watch.add_argument('--interval', type=float, default=3, help='Refresh seconds (default: 3)')
+    bench = commands.add_parser('bench', help="Run a run's benchmarks now, even while the agent is still writing code")
+    bench.add_argument('run_dir', type=Path)
+    bench.add_argument('--only', action='append', default=[], metavar='NAME', help='Run only this benchmark; repeat for several')
+    bench.add_argument('--in-place', action='store_true', help='Run in project/ itself instead of a snapshot copy')
+    bench.add_argument('--list', action='store_true', help='List the benchmark definitions without running them')
+    memory = commands.add_parser('memory', help='Search or add to long-term memory (mem0)')
+    memory.add_argument('action', choices=('search', 'add', 'list'))
+    memory.add_argument('text', nargs='?', help='Query for search; memory text for add')
+    memory.add_argument('--limit', type=int, default=10)
+    memory.add_argument('--memory', choices=('local', 'cloud'), default='local')
+    memory.add_argument('--memory-dir', type=Path, default=None)
+    memory.add_argument('--memory-user', default=os.getenv('AGEN1_MEMORY_USER', 'agen1'))
+    memory.add_argument('--memory-config', type=Path, default=None)
+    memory.add_argument('--base-url', default=os.getenv('AGEN1_BASE_URL', DEFAULT_URL))
+    memory.add_argument('--model', default=os.getenv('AGEN1_MODEL', DEFAULT_MODEL))
+    doctor = commands.add_parser('doctor', help='Check configuration, optional features, and local model connectivity')
+    doctor.add_argument('--base-url', default=os.getenv('AGEN1_BASE_URL', DEFAULT_URL))
+    doctor.add_argument('--model', default=os.getenv('AGEN1_MODEL', DEFAULT_MODEL))
     return p
 
 
 async def doctor(args):
-    for name in ('SEMANTIC_SCHOLAR_API_KEY', 'BRAVE_SEARCH_API_KEY', 'LOCAL_LLM_API_KEY'):
+    print(f'Python {sys.version.split()[0]} at {sys.executable}')
+    for name in ('LOCAL_LLM_API_KEY', 'SEMANTIC_SCHOLAR_API_KEY', 'BRAVE_SEARCH_API_KEY', 'OPENALEX_API_KEY', 'MEM0_API_KEY'):
         print(f'{name}: {"set" if os.getenv(name) else "not set"}')
+    print(f'PDF extraction (pypdf): {"installed" if importlib.util.find_spec("pypdf") else "not installed; pip install -e .[pdf]"}')
+    mem0 = importlib.util.find_spec('mem0') is not None
+    print(f'Long-term memory (mem0): {"installed" if mem0 else "not installed; " + INSTALL_HINT}; store: {memory_dir()}')
+    if mem0 and os.getenv('AGEN1_MEMORY_EMBEDDER', 'fastembed').startswith('fastembed') and importlib.util.find_spec('fastembed') is None:
+        print('  warning: the default embedder needs fastembed: ' + INSTALL_HINT)
+    print(f'git (project checkpoints): {"found" if shutil.which("git") else "not found; build checkpoints are skipped"}')
     headers = {'Authorization': 'Bearer ' + os.environ['LOCAL_LLM_API_KEY']} if os.getenv('LOCAL_LLM_API_KEY') else {}
+    print(f'Model server: {args.base_url}')
     data = await HTTP(10).json(args.base_url.rstrip('/') + '/models', headers=headers)
     models = [x['id'] for x in data.get('data', [])]
     print('Available models:', ', '.join(models) or '(none)')
     if args.model not in models:
         raise ValueError(f'Requested model {args.model} is not listed by the server')
-    print('Model endpoint is reachable. Research API credentials have not been validated remotely.')
+    print(f'Model {args.model} is reachable. Research API credentials have not been validated remotely.')
+    probe = Config('doctor', Path('.'), base_url=args.base_url, model=args.model, context_limit=0, request_timeout=30)
+    limit = await LLM(probe, None, HTTP(30)).detect_context_limit()
+    print(f'Context window: {limit:,} tokens (reported by the server)' if limit else
+          f'Context window: not reported by the server; runs assume {DEFAULT_CONTEXT_LIMIT:,} tokens unless you set --context-limit or AGEN1_CONTEXT_LIMIT')
 
 
 async def run(config):
@@ -84,8 +134,10 @@ async def run(config):
     await import_materials(store, journal, config.proposal, config.material, timeout=config.request_timeout)
     http = DemoHTTP() if config.demo else HTTP(config.request_timeout)
     llm = LLM(config, journal, http)
+    await resolve_context_limit(config, llm, journal)
     tools = Tools(config, store, journal, http)
-    engine = Engine(config, llm, tools, store, journal)
+    memory = Memory.open(config, journal)
+    engine = Engine(config, llm, tools, store, journal, memory)
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, engine.request_stop)
@@ -93,11 +145,31 @@ async def run(config):
         if config.demo:
             journal.event('coordinator', 'demo', 'OFFLINE DEMO: all retrieved evidence is synthetic')
         if config.allow_shell:
-            journal.event('coordinator', 'permissions', 'Autonomous shell enabled with current OS-user permissions; this is not a sandbox')
+            journal.event('coordinator', 'permissions', 'Research agents may run shell commands with your OS permissions; this is not a sandbox')
+        if config.build:
+            journal.event('coordinator', 'permissions', f'The build agent runs shell commands with your OS permissions in {config.run_dir / "project"}; this is not a sandbox')
+        journal.event('coordinator', 'watch', f'Follow along from another terminal: agen1 watch {config.run_dir}')
         return await engine.run()
     finally:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.remove_signal_handler(sig)
+
+
+async def resolve_context_limit(config, llm, journal):
+    """Use the window the server reports unless the user set one, and never more than the server allows."""
+    requested = config.context_limit
+    detected = None if config.demo else await llm.detect_context_limit()
+    if requested and detected and requested > detected:
+        journal.event('coordinator', 'context', f'--context-limit {requested:,} is more than the server allows; using its {detected:,}-token window')
+        limit, source = detected, 'reported by the server'
+    elif requested:
+        limit, source = requested, 'set by you'
+    else:
+        limit, source = detected or DEFAULT_CONTEXT_LIMIT, 'reported by the server' if detected else 'default; the server did not report one'
+    config.context_limit = llm.context_limit = limit
+    if config.max_output_tokens * 2 > limit:
+        raise ValueError(f'max_output_tokens must be at most half of the {limit}-token context window')
+    journal.event('coordinator', 'context', f'Context window: {limit:,} tokens ({source}); agents compact their context at {config.compact_at:.0%} of it')
 
 
 @contextmanager
@@ -111,12 +183,99 @@ def run_lock(directory):
         yield
 
 
+def run_directory(path):
+    directory = path.expanduser().resolve()
+    if not directory.is_dir():
+        raise ValueError(f'No run directory at {directory}')
+    return directory
+
+
+async def bench(args):
+    directory = run_directory(args.run_dir)
+    project = directory / 'project'
+    if not project.is_dir():
+        raise ValueError('This run has no project/ yet; the build phase creates it after research')
+    if args.list:
+        for b in load_manifest(project) or []:
+            print(f"{b['name']}: {b['command']}  (metric {b['metric'] or '—'}, goal {b['goal']}, target {fmt(b['target'])}, timeout {b['timeout']:.0f}s)")
+        return 0
+    journal = Journal(directory, quiet=True)
+    print(f"Running benchmarks {'in place' if args.in_place else 'on a snapshot of'} {project} ...", flush=True)
+    result = await Benchmarks(directory, project, journal.clean).run('user', args.only or None, use_snapshot=not args.in_place)
+    if not result['results']:
+        print(result.get('message', 'No benchmarks defined yet.'))
+        return 0
+    journal.event('benchmarks', 'user', 'User ran benchmarks: ' + '; '.join(f"{r['name']} {r['status']} {fmt(r['value'])}" for r in result['results']))
+    for r in result['results']:
+        print(f"{r['name']:<24} {r['status']:<13} {fmt(r['value']):>10}  target {fmt(r['target'])} ({r['goal']})  {r['seconds']}s  metrics {json.dumps(r['metrics'])}")
+        if r.get('hint'):
+            print('    hint: ' + r['hint'])
+        if r['status'] in ('fail', 'timeout', 'no_metric'):
+            print('    ' + r['output_tail'][-800:].replace('\n', '\n    '))
+    print(f'Scoreboard: {directory / "BENCHMARKS.md"}')
+    return 0 if all(r['status'] == 'pass' for r in result['results']) else 4
+
+
+def watch(args):
+    directory = run_directory(args.run_dir)
+    color = sys.stdout.isatty()
+    try:
+        while True:
+            text = render(directory, color=color, width=shutil.get_terminal_size((110, 40)).columns)
+            print(('\x1b[2J\x1b[H' if color else '') + text, flush=True)
+            if (read_json(directory / 'status.json', {}) or {}).get('phase') == 'complete':
+                print('\nRun complete. Paper: ' + str(directory / 'paper.md'))
+                return 0
+            if not color:
+                print('-' * 40)
+            time.sleep(max(.5, args.interval))
+    except KeyboardInterrupt:
+        return 0
+
+
+async def memory_command(args):
+    if args.action in ('search', 'add') and not args.text:
+        raise ValueError(f'memory {args.action} needs text')
+    try:
+        backend, description = open_backend(args.memory, args.base_url, args.model, args.memory_dir, args.memory_config)
+    except ImportError:
+        raise ValueError(f'mem0 is not installed. {INSTALL_HINT}') from None
+    memory = Memory(backend, args.memory_user, description=description)
+    print(f'Memory: {description}; namespace {args.memory_user!r}')
+    if args.action == 'add':
+        if not await memory.remember(args.text, 'user-note', source='cli'):
+            raise RuntimeError(f'Could not store the memory: {memory.last_error}')
+        print('Stored.')
+        return 0
+    if args.action == 'list':
+        found = await memory.guarded('get_all', filters={'user_id': args.memory_user}, top_k=args.limit)
+        items = [{'memory': i.get('memory'), 'kind': (i.get('metadata') or {}).get('kind')} for i in (found or {}).get('results', [])] if isinstance(found, dict) else (found or [])
+    else:
+        items = await memory.recall(args.text, limit=args.limit)
+    if memory.last_error:
+        raise RuntimeError(memory.last_error)
+    for item in items:
+        score = f" ({item['score']})" if item.get('score') is not None else ''
+        print(f"- [{item.get('kind') or 'memory'}]{score} {item['memory']}")
+    if not items:
+        print('No memories found.')
+    return 0
+
+
 def main(argv=None):
+    # Keys and endpoints in ./.env (or AGEN1_ENV_FILE) apply unless already set in the shell.
+    load_env_file(os.getenv('AGEN1_ENV_FILE', '.env'))
     args = parser().parse_args(argv)
     try:
         if args.command == 'doctor':
             asyncio.run(doctor(args))
             return 0
+        if args.command == 'bench':
+            return asyncio.run(bench(args))
+        if args.command == 'watch':
+            return watch(args)
+        if args.command == 'memory':
+            return asyncio.run(memory_command(args))
         if args.command == 'add-material':
             directory = args.run_dir.expanduser().resolve()
             if not args.proposal and not args.material:
@@ -131,10 +290,14 @@ def main(argv=None):
             print(f'Imported {len(ids)} new material(s). Resume the run to use them.')
             return 0
         if args.command == 'status':
-            for name in ('summary.json', 'status.json', 'plan.json'):
-                path = args.run_dir / name
-                if path.exists():
-                    print(f'{name}:\n{path.read_text()}')
+            directory = run_directory(args.run_dir)
+            if args.json:
+                for name in ('summary.json', 'status.json', 'plan.json'):
+                    path = directory / name
+                    if path.exists():
+                        print(f'{name}:\n{path.read_text()}')
+            else:
+                print(render(directory, color=sys.stdout.isatty(), width=shutil.get_terminal_size((110, 40)).columns))
             return 0
         values = vars(args).copy()
         values.pop('command')
@@ -151,7 +314,10 @@ def main(argv=None):
         with run_lock(config.run_dir):
             summary = asyncio.run(run(config))
         print(f"Artifacts: {config.run_dir}")
-        return 0 if summary['notes'] else 2
+        print(f"Paper: {config.run_dir / 'paper.md'}")
+        if summary.get('build'):
+            print(f"Code: {config.run_dir / 'project'}   Scoreboard: {config.run_dir / 'BENCHMARKS.md'}")
+        return 0 if summary['notes'] or (summary.get('build') or {}).get('results') else 2
     except (ValueError, RuntimeError, OSError, KeyError) as e:
         print(f'Error: {e}', file=sys.stderr)
         return 1
