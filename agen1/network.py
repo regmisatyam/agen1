@@ -110,6 +110,7 @@ class LLM:
         # Once seen, ask the server to skip reasoning for the rest of the session.
         self.disable_thinking = config.no_reasoning
         self.template_kwargs_supported = True
+        self.misfiled_seen = False
         # Streaming keeps bytes flowing, because some network paths stall silent
         # responses after a few seconds, and it preserves partial text.
         self.streaming = True
@@ -122,6 +123,10 @@ class LLM:
     def output_cap(self):
         """The most output tokens a retry of a cut-off structured reply may ask for."""
         return max(self.output_budget(False), min(OUTPUT_CAP, self.context_limit // 4))
+
+    def thinking_off(self):
+        """Whether requests ask the server to skip reasoning (and it accepts the request)."""
+        return self.disable_thinking and self.template_kwargs_supported
 
     def request_seconds(self, output_tokens):
         """A long reply needs time to be generated: at least the configured timeout."""
@@ -306,10 +311,24 @@ class LLM:
             if content:
                 return self.accept(agent, max(partial, content, key=len), finish_reason, final, max_tokens)
             reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+            # With thinking off, anything filed as reasoning can only be the answer: some servers'
+            # reasoning parsers file a whole reply there when thinking is off, or when the model
+            # opens <think> and ends its turn without closing it. Asking again gets the same reply.
+            misfiled = (reasoning or unwrap_reasoning(message.get("content"))).strip()
+            if misfiled and finish_reason == "stop" and self.thinking_off():
+                if not self.misfiled_seen:
+                    self.misfiled_seen = True
+                    self.journal.event(agent, "recovery", "The server returned the model's answer as reasoning text, with no answer "
+                                       "text; using it as the answer (the server's reasoning parser misfiles replies when thinking is off)")
+                return self.accept(agent, misfiled, finish_reason, final, max_tokens)
             diagnosis = f"finish_reason={finish_reason}, reasoning_chars={len(reasoning)}, max_tokens={output_tokens}"
-            self.journal.event(agent, "llm_retry", f"Unusable model reply ({diagnosis}); retrying without reasoning and with more output tokens", attempt=attempt + 1)
+            # Only a reply that ran out of room gains anything from more output tokens.
+            grow = finish_reason == "length"
+            retry = "retrying" + ("" if self.thinking_off() else " without reasoning") + (" and with more output tokens" if grow else "")
+            self.journal.event(agent, "llm_retry", f"Unusable model reply ({diagnosis}); {retry}", attempt=attempt + 1, reasoning=reasoning[:500])
             self.disable_thinking = True
-            output_tokens *= 2
+            if grow:
+                output_tokens *= 2
         if final and partial:
             return self.accept(agent, partial, "interrupted", final, output_tokens)
         raise ValueError(f"Model returned empty/non-text content ({diagnosis})")
@@ -332,6 +351,13 @@ def strip_reasoning(content):
     if not isinstance(content, str):
         return ""
     return re.sub(r"<think>.*?(</think>|\Z)", "", content, flags=re.S | re.I).strip()
+
+
+def unwrap_reasoning(content):
+    """The text inside inline reasoning tags, for a reply that has nothing outside them."""
+    if not isinstance(content, str):
+        return ""
+    return re.sub(r"</?think>", "", content, flags=re.I).strip()
 
 
 def extract_json(text, accept=lambda value: isinstance(value, dict)):

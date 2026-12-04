@@ -140,6 +140,28 @@ class Memory:
         journal.event("memory", "status", f"Long-term memory on: {description}; namespace {config.memory_user!r}")
         return cls(backend, config.memory_user, journal, config.memory_infer, description=description)
 
+    def close(self):
+        """Release the store. A local store's folder is locked while any client has it open,
+        even within one process, so a later run would otherwise find it in use."""
+        backend, self.backend, self.enabled = self.backend, None, False
+        if backend is None:
+            return
+        # A call that timed out may still be running in its thread; do not wait on it for long.
+        locked = self.lock.acquire(timeout=5)
+        try:
+            # mem0's own close() releases only its history database, not the vector store.
+            stores = (backend, getattr(getattr(backend, "vector_store", None), "client", None),
+                      getattr(getattr(backend, "_telemetry_vector_store", None), "client", None))
+            for store in stores:
+                try:
+                    if callable(getattr(store, "close", None)):
+                        store.close()
+                except Exception:
+                    pass
+        finally:
+            if locked:
+                self.lock.release()
+
     def call(self, method, *args, **kwargs):
         with self.lock:
             return getattr(self.backend, method)(*args, **kwargs)

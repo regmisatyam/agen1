@@ -117,6 +117,31 @@ class EmptyReplyTests(Fixture):
         self.assertEqual(bodies[2]['chat_template_kwargs'], {'enable_thinking': False})
         self.assertEqual(bodies[2]['max_tokens'], 100)
 
+    async def test_answer_filed_as_reasoning_is_used_when_thinking_is_off(self):
+        """The Mac mini run: with thinking off, every researcher reply came back with ~57
+        characters of "reasoning", no content, and finish_reason=stop. Retrying with more
+        output tokens returned the same reply until the error limit."""
+        action = '{"tool":"search_papers","args":{"query":"YaRN RoPE"}}'
+        replies = [reply('', reasoning_content='Let me think.'),  # thinking on: real reasoning, retried with it off
+                   reply('', reasoning_content=action), reply(None, reasoning=action), reply('<think>' + action)]
+        bodies = []
+        async def serve(url, **kw):
+            bodies.append(kw['body'])
+            return replies.pop(0)
+        http = Transport(None)
+        http.json = serve
+        llm = LLM(self.config, self.journal, http)
+        for _ in range(3):
+            self.assertEqual(await llm.chat('a', [{'role': 'user', 'content': 'q'}], structured=True), action)
+        self.assertEqual([b['max_tokens'] for b in bodies], [100, 100, 100, 100], 'a reply that ended normally needs no more room')
+        self.assertNotIn('chat_template_kwargs', bodies[0])
+        retry = self.events('llm_retry')
+        self.assertEqual(len(retry), 1)
+        self.assertIn('retrying without reasoning', retry[0]['summary'])
+        self.assertNotIn('more output tokens', retry[0]['summary'])
+        self.assertEqual(retry[0]['data']['reasoning'], 'Let me think.')
+        self.assertEqual(len(self.events('recovery')), 1, 'explained once, not on every reply')
+
     async def test_server_rejecting_template_kwargs_still_gets_answers(self):
         bodies = []
         async def serve(url, **kw):

@@ -716,6 +716,30 @@ class MemoryTests(Fixture):
             config.demo = True
             self.assertFalse(Memory.open(config, journal).enabled)
 
+    async def test_each_run_releases_the_local_store_for_the_next(self):
+        """The interactive session runs several runs in one process, and a local store's
+        folder stays locked while any client has it open."""
+        try:
+            from qdrant_client import QdrantClient
+        except ImportError:
+            self.skipTest('qdrant-client is not installed')
+        path = str(Path(self.temp.name) / 'qdrant')
+        closed = []
+        for number in (1, 2):
+            backend = FakeMem0()
+            backend.vector_store = type('Store', (), {'client': QdrantClient(path=path)})()
+            backend.close = lambda number=number: closed.append(number)
+            config = Config(TOPIC, Path(self.temp.name) / f'run{number}', demo=True, hours=.01)
+            with patch.object(Memory, 'open', return_value=Memory(backend)), patch.object(Engine, 'run', AsyncMock(return_value=0)), \
+                    redirect_stdout(io.StringIO()):
+                from agen1.cli import run
+                self.assertEqual(await run(config), 0)
+        self.assertEqual(closed, [1, 2])
+        memory = Memory(FakeMem0())
+        memory.close()
+        memory.close()
+        self.assertFalse(memory.enabled)
+
     def test_missing_mem0_leaves_no_trace(self):
         target = Path(self.temp.name) / 'never-created'
         with patch('agen1.memory.importlib.util.find_spec', return_value=None), self.assertRaises(ImportError):
