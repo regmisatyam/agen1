@@ -81,6 +81,22 @@ What the options mean:
 | `--no-reasoning` | starts with thinking off; reasoning models otherwise spend their output budget thinking |
 | `--request-timeout 180`, `--stall-seconds 600` | generous limits for a local model |
 
+Or do the same interactively. `agen1` with no command opens a session that remembers your settings:
+
+```text
+$ agen1
+› /url http://your-server/v1
+› /model llm1
+› /time 15m
+› /research 5m
+› /reasoning off
+› /set request_timeout 180
+› /set stall_seconds 600
+› How do Bloom filters trade false-positive rate for memory against exact hash sets? @notes.md
+```
+
+Next time, `agen1` starts with the same server, model, and times; just type the question. `/help` lists every command, and `@path` attaches files.
+
 ## 5. Watch it, and check the benchmarks while it writes
 
 Open a second terminal in the repository (activate the venv again):
@@ -168,6 +184,8 @@ Lower `--compact-at` (for example `0.5`) to keep prompts shorter and steps faste
 | `doctor` cannot connect | Check `AGEN1_BASE_URL` (must end in `/v1`) and that the server is running and reachable from this machine. |
 | `Requested model ... is not listed` | Copy an ID from the `Available models` line into `AGEN1_MODEL`. |
 | `Model returned empty/non-text content` | A reasoning model used its whole output budget: add `--no-reasoning`, or raise `--max-output-tokens` and `--request-timeout`. |
+| `ActionFormatError: Your last reply was cut off at the output limit` | The model tried to write more than one reply holds, even after a retry with twice the room. Engineers are told to write in parts with `append_file`; if it keeps happening, raise `--max-output-tokens`. |
+| `ActionFormatError: ... not valid JSON` / `no JSON` | The model's reply was not an action. Look at the `llm_response` event before the error in `events.jsonl` to see what it wrote. |
 | Build phase skipped | Fewer than 30 seconds were left after research. Give the run more time or a smaller `--research-time`. |
 | Benchmarks show `no_metric` | The benchmark did not print its metric. It must print a JSON object on its last line, e.g. `{"accuracy": 0.9}`. |
 | Memory shows `off (mem0 not installed)` | `pip install -e '.[memory]'`. |

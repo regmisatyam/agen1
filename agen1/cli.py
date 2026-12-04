@@ -18,7 +18,7 @@ from .materials import import_materials
 from .demo import DemoHTTP
 from .engine import Engine
 from .memory import INSTALL_HINT, Memory, memory_dir, open_backend
-from .network import DEFAULT_CONTEXT_LIMIT, HTTP, LLM
+from .network import DEFAULT_CONTEXT_LIMIT, HTTP, LLM, auto_output_tokens
 from .storage import Journal, Store
 from .tools import Tools
 
@@ -27,10 +27,28 @@ DEFAULT_URL = 'http://127.0.0.1:11434/v1'
 DEFAULT_MODEL = 'qwen2.5:14b'
 
 
+DESCRIPTION = 'Autonomous, local-first research lab: literature research, then code, benchmarks, and a paper'
+COMMANDS = ('run', 'add-material', 'status', 'watch', 'bench', 'memory', 'doctor')
+
+
+def run_parser():
+    """The run options alone: what `agen1` with no command takes to open a session."""
+    p = argparse.ArgumentParser(prog='agen1', description=DESCRIPTION + '. With no command, agen1 opens an interactive session: '
+                                'type a research question to start, /help for commands. Options given here apply to that session.')
+    add_run_options(p)
+    return p
+
+
 def parser():
-    p = argparse.ArgumentParser(prog='agen1', description='Autonomous, local-first research lab: literature research, then code, benchmarks, and a paper')
+    p = argparse.ArgumentParser(prog='agen1', description=DESCRIPTION,
+                                epilog='Run agen1 with no command, or with just a question and run options, for the interactive session.')
     commands = p.add_subparsers(dest='command', required=True)
-    run = commands.add_parser('run', help='Start or resume a research run')
+    add_run_options(commands.add_parser('run', help='Start or resume a research run'))
+    add_commands(commands)
+    return p
+
+
+def add_run_options(run):
     run.add_argument('topic', nargs='?', help='Research question; optional when resuming')
     duration = run.add_mutually_exclusive_group()
     duration.add_argument('--hours', type=float, help='Maximum session duration, including building and writing (default: 1 hour)')
@@ -50,7 +68,7 @@ def parser():
     run.add_argument('--model', default=os.getenv('AGEN1_MODEL', DEFAULT_MODEL), help='LLM model ID (env: AGEN1_MODEL)')
     run.add_argument('--workers', type=int, default=3)
     run.add_argument('--llm-concurrency', type=int, default=2)
-    run.add_argument('--request-timeout', type=float, default=60)
+    run.add_argument('--request-timeout', type=float, default=60, help='Seconds per request; long model replies get more (default: 60)')
     run.add_argument('--max-steps', type=int, default=500, help='Per-agent action limit')
     run.add_argument('--max-tokens', type=int, default=0, help='Optional cap on LLM tokens across the whole session; 0 (default) leaves the time budget in charge')
     run.add_argument('--context-limit', type=int, default=os.getenv('AGEN1_CONTEXT_LIMIT') or '0',
@@ -58,10 +76,14 @@ def parser():
                           "Default 0 asks the server, falling back to 100000")
     run.add_argument('--compact-at', type=float, default=os.getenv('AGEN1_COMPACT_AT') or '0.8',
                      help="Compact an agent's conversation when a request would pass this share of the window (default: 0.8)")
-    run.add_argument('--max-output-tokens', type=int, default=2048)
+    run.add_argument('--max-output-tokens', type=int, default=int(os.getenv('AGEN1_MAX_OUTPUT_TOKENS') or 0),
+                     help='Most tokens in one model reply. Default 0 sizes it from the context window (8192 for windows of 128k+); '
+                          'a reply cut off at this limit is retried with more room')
     run.add_argument('--context-chars', type=int, default=40000, help='Soft character budget for the evidence and history in each agent request')
     run.add_argument('--stall-seconds', type=float, default=180)
-    run.add_argument('--max-restarts', type=int, default=5, help='Recovery rounds for failed researchers and for a failed builder')
+    run.add_argument('--max-restarts', type=int, default=5,
+                     help='Recovery rounds for failed researchers. The build phase keeps fixing failed tasks until its time ends, '
+                          'pausing between attempts after this many failures in a row (default: 5)')
     run.add_argument('--no-reasoning', action='store_true', help='Ask the server to skip model reasoning from the start (chat_template_kwargs enable_thinking=false)')
     run.add_argument('--allow-shell', action='store_true', help='Also let research agents run shell commands (the builder always can)')
     run.add_argument('--full-access', action='store_true', help='Allow file tools outside the run directory')
@@ -73,6 +95,9 @@ def parser():
     run.add_argument('--memory-config', type=Path, default=None, help='JSON file with a full mem0 configuration, replacing the local defaults')
     run.add_argument('--verbose', action='store_true', help='Display full conversations and tool results in terminal')
     run.add_argument('--demo', action='store_true', help='Offline synthetic demonstration; no LLM or API keys required')
+
+
+def add_commands(commands):
     add = commands.add_parser('add-material', help='Import context into an existing stopped run')
     add.add_argument('--run-dir', type=Path, required=True)
     add.add_argument('--proposal', type=Path, action='append', default=[])
@@ -101,7 +126,6 @@ def parser():
     doctor = commands.add_parser('doctor', help='Check configuration, optional features, and local model connectivity')
     doctor.add_argument('--base-url', default=os.getenv('AGEN1_BASE_URL', DEFAULT_URL))
     doctor.add_argument('--model', default=os.getenv('AGEN1_MODEL', DEFAULT_MODEL))
-    return p
 
 
 async def doctor(args):
@@ -128,8 +152,9 @@ async def doctor(args):
           f'Context window: not reported by the server; runs assume {DEFAULT_CONTEXT_LIMIT:,} tokens unless you set --context-limit or AGEN1_CONTEXT_LIMIT')
 
 
-async def run(config):
-    journal = Journal(config.run_dir, verbose=config.verbose)
+async def run(config, compact=False):
+    """compact: the interactive session's console view, which leaves out raw model traffic."""
+    journal = Journal(config.run_dir, verbose=config.verbose, compact=compact, color=compact and sys.stdout.isatty())
     store = Store(config.run_dir, config.topic, journal)
     await import_materials(store, journal, config.proposal, config.material, timeout=config.request_timeout)
     http = DemoHTTP() if config.demo else HTTP(config.request_timeout)
@@ -139,8 +164,17 @@ async def run(config):
     memory = Memory.open(config, journal)
     engine = Engine(config, llm, tools, store, journal, memory)
     loop = asyncio.get_running_loop()
+    current = asyncio.current_task()
+
+    def interrupt():
+        # First Ctrl+C: stop and write the paper from what was found. Second: stop at once.
+        if engine.stop.is_set():
+            journal.event('coordinator', 'stop', 'Stopping at once; the evidence so far is saved')
+            current.cancel()
+        else:
+            engine.request_stop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, engine.request_stop)
+        loop.add_signal_handler(sig, interrupt)
     try:
         if config.demo:
             journal.event('coordinator', 'demo', 'OFFLINE DEMO: all retrieved evidence is synthetic')
@@ -169,7 +203,9 @@ async def resolve_context_limit(config, llm, journal):
     config.context_limit = llm.context_limit = limit
     if config.max_output_tokens * 2 > limit:
         raise ValueError(f'max_output_tokens must be at most half of the {limit}-token context window')
-    journal.event('coordinator', 'context', f'Context window: {limit:,} tokens ({source}); agents compact their context at {config.compact_at:.0%} of it')
+    output = f'{config.max_output_tokens:,} tokens (set by you)' if config.max_output_tokens else f'{auto_output_tokens(limit):,} tokens (sized from the window)'
+    journal.event('coordinator', 'context', f'Context window: {limit:,} tokens ({source}); agents compact their context at {config.compact_at:.0%} of it; '
+                  f'replies up to {output}')
 
 
 @contextmanager
@@ -262,9 +298,46 @@ async def memory_command(args):
     return 0
 
 
+def run_config(values):
+    """A validated Config from run options (argparse dests), resuming the topic of an existing run directory."""
+    values = dict(values)
+    values.pop('command', None)
+    seconds = values.pop('seconds', None)
+    values['hours'] = seconds / 3600 if seconds is not None else (values['hours'] if values.get('hours') is not None else 1)
+    values['run_dir'] = Path(values.get('run_dir') or Path('runs') / datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')).expanduser().resolve()
+    existing = values['run_dir'] / 'state.json'
+    if not values.get('topic') and existing.exists():
+        values['topic'] = json.loads(existing.read_text())['topic']
+    values['topic'] = values.get('topic') or ''
+    config = Config(**values)
+    config.validate()
+    return config
+
+
+def execute(config, compact=False):
+    """Run a session to the end and print where its results are. Returns the exit code."""
+    config.run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        with run_lock(config.run_dir):
+            summary = asyncio.run(run(config, compact=compact))
+    except asyncio.CancelledError:
+        print(f'Stopped before the paper was written. Evidence so far: {config.run_dir}', file=sys.stderr)
+        return 130
+    print(f"Artifacts: {config.run_dir}")
+    print(f"Paper: {config.run_dir / 'paper.md'}")
+    if summary.get('build'):
+        print(f"Code: {config.run_dir / 'project'}   Scoreboard: {config.run_dir / 'BENCHMARKS.md'}")
+    return 0 if summary['notes'] or (summary.get('build') or {}).get('results') else 2
+
+
 def main(argv=None):
     # Keys and endpoints in ./.env (or AGEN1_ENV_FILE) apply unless already set in the shell.
     load_env_file(os.getenv('AGEN1_ENV_FILE', '.env'))
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # No command, or a question and options: the interactive session, like `claude`.
+    if not argv or (argv[0] not in COMMANDS and argv[0] not in ('-h', '--help')):
+        from .interactive import interactive
+        return interactive(argv)
     args = parser().parse_args(argv)
     try:
         if args.command == 'doctor':
@@ -299,25 +372,7 @@ def main(argv=None):
             else:
                 print(render(directory, color=sys.stdout.isatty(), width=shutil.get_terminal_size((110, 40)).columns))
             return 0
-        values = vars(args).copy()
-        values.pop('command')
-        seconds = values.pop('seconds')
-        values['hours'] = seconds / 3600 if seconds is not None else (args.hours if args.hours is not None else 1)
-        values['run_dir'] = (args.run_dir or Path('runs') / datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')).resolve()
-        existing = values['run_dir'] / 'state.json'
-        if not values['topic'] and existing.exists():
-            values['topic'] = json.loads(existing.read_text())['topic']
-        values['topic'] = values['topic'] or ''
-        config = Config(**values)
-        config.validate()
-        config.run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with run_lock(config.run_dir):
-            summary = asyncio.run(run(config))
-        print(f"Artifacts: {config.run_dir}")
-        print(f"Paper: {config.run_dir / 'paper.md'}")
-        if summary.get('build'):
-            print(f"Code: {config.run_dir / 'project'}   Scoreboard: {config.run_dir / 'BENCHMARKS.md'}")
-        return 0 if summary['notes'] or (summary.get('build') or {}).get('results') else 2
+        return execute(run_config(vars(args)))
     except (ValueError, RuntimeError, OSError, KeyError) as e:
         print(f'Error: {e}', file=sys.stderr)
         return 1

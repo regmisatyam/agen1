@@ -18,7 +18,9 @@ class HTTP:
     def __init__(self, timeout=60):
         self.timeout = timeout
 
-    async def request(self, url, *, headers=None, body=None, max_bytes=2_000_000):
+    async def request(self, url, *, headers=None, body=None, max_bytes=2_000_000, timeout=None):
+        """timeout overrides the client's deadline for this request, e.g. for a long model reply."""
+        timeout = timeout or self.timeout
         if urlsplit(url).scheme not in ("http", "https"):
             raise ValueError("Only HTTP(S) URLs are supported")
         import base64
@@ -29,11 +31,11 @@ class HTTP:
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
             payload = json.dumps({"url": url, "headers": headers or {}, "body": body,
-                                  "timeout": self.timeout, "max_bytes": max_bytes}).encode()
+                                  "timeout": timeout, "max_bytes": max_bytes}).encode()
             try:
-                stdout, stderr = await asyncio.wait_for(proc.communicate(payload), timeout=self.timeout)
+                stdout, stderr = await asyncio.wait_for(proc.communicate(payload), timeout=timeout)
             except TimeoutError as e:
-                raise HTTPError(f"Request to {urlsplit(url).hostname} exceeded {self.timeout}s", True) from e
+                raise HTTPError(f"Request to {urlsplit(url).hostname} exceeded {timeout:.0f}s", True) from e
             if proc.returncode:
                 raise HTTPError("HTTP helper failed; check URL and configured CA trust", False)
             result = json.loads(stdout)
@@ -64,6 +66,30 @@ REPORTED_PROMPT = re.compile(r"(\d+)(?: in the messages| input tokens)", re.I)
 # Stay a little under the window: token counts here are estimates.
 WINDOW_USE = .95
 CUT_MARK = "\n...[cut to fit the model's context limit]"
+# A reply cut off at the output limit is retried with up to this many output tokens.
+OUTPUT_CAP = 16_384
+# Slowest generation speed assumed when giving a long reply time to finish, in tokens per second.
+MIN_TOKENS_PER_SECOND = 25
+
+
+def auto_output_tokens(context_limit):
+    """Output tokens per reply when the user sets none: room for a file of code in one
+    reply on large windows, without crowding the prompt out of small ones."""
+    return min(8192, max(1024, context_limit // 16))
+
+
+class Reply(str):
+    """Model text that also records how the reply ended. It behaves as a plain string."""
+
+    def __new__(cls, text, finish_reason=None, output_tokens=0):
+        reply = super().__new__(cls, text)
+        reply.finish_reason, reply.output_tokens = finish_reason, output_tokens
+        return reply
+
+    @property
+    def truncated(self):
+        """The model was still writing when the output limit or the deadline stopped it."""
+        return self.finish_reason in ("length", "interrupted")
 
 
 class LLM:
@@ -88,12 +114,25 @@ class LLM:
         # responses after a few seconds, and it preserves partial text.
         self.streaming = True
 
+    @property
+    def max_output(self):
+        """Output tokens per ordinary reply; 0 in the config means size it from the window."""
+        return self.config.max_output_tokens or auto_output_tokens(self.context_limit)
+
+    def output_cap(self):
+        """The most output tokens a retry of a cut-off structured reply may ask for."""
+        return max(self.output_budget(False), min(OUTPUT_CAP, self.context_limit // 4))
+
+    def request_seconds(self, output_tokens):
+        """A long reply needs time to be generated: at least the configured timeout."""
+        return max(self.config.request_timeout, output_tokens / MIN_TOKENS_PER_SECOND)
+
     def prompt_tokens(self, messages):
         return int(sum(len(m["content"]) for m in messages) / self.chars_per_token) + 4 * len(messages)
 
     def output_budget(self, final):
         # A paper needs more room than a single tool decision.
-        wanted = max(self.config.max_output_tokens, 4096) if final else self.config.max_output_tokens
+        wanted = max(self.max_output, 4096) if final else self.max_output
         return min(wanted, self.context_limit // 2)
 
     def session_ceiling(self, final):
@@ -104,7 +143,7 @@ class LLM:
         """Prompt characters one request can carry within the window and any session cap."""
         chars = (int(self.context_limit * WINDOW_USE) - self.output_budget(final)) * self.chars_per_token
         if self.config.max_tokens:
-            left = self.session_ceiling(final) - self.tokens - self.reserved - self.config.max_output_tokens
+            left = self.session_ceiling(final) - self.tokens - self.reserved - self.max_output
             chars = min(chars, left * 4)
         return max(0, int(chars))
 
@@ -180,34 +219,42 @@ class LLM:
             shrunk = int((self.prompt_tokens(messages) + output_tokens) * .75)
             self.context_limit = max(1000, min(self.context_limit, shrunk))
 
-    async def chat(self, agent, messages, *, final=False):
+    async def chat(self, agent, messages, *, final=False, structured=False):
+        """One model reply as a Reply string.
+
+        structured: the caller needs the whole reply (a JSON action or plan), so a reply cut
+        off at the output limit is regenerated with more room instead of returned unusable."""
         async with self.gate:
             messages = self.fit(agent, messages, self.output_budget(final))
-            estimate = sum(len(m["content"]) for m in messages) // 4 + self.config.max_output_tokens
+            estimate = sum(len(m["content"]) for m in messages) // 4 + self.max_output
             if self.config.max_tokens and self.tokens + self.reserved + estimate > self.session_ceiling(final):
                 raise RuntimeError("LLM token budget exhausted; end research and synthesize")
             self.reserved += estimate
             try:
                 self.journal.event(agent, "llm_request", f"Requesting {self.config.model}", messages=messages)
-                return await self.generate(agent, messages, final)
+                return await self.generate(agent, messages, final, structured)
             finally:
                 self.reserved -= estimate
 
-    async def generate(self, agent, messages, final):
+    async def generate(self, agent, messages, final, structured=False):
         base_output = output_tokens = self.output_budget(final)
         diagnosis = "no response"
         partial = ""
         for attempt in range(3):
             # Retries raise the output budget, which must not push past the window.
             room = int(self.context_limit * WINDOW_USE) - self.prompt_tokens(messages)
+            max_tokens = max(1, min(output_tokens, room))
             body = {"model": self.config.model, "messages": messages, "temperature": .2,
-                    "max_tokens": max(1, min(output_tokens, room)), "stream": self.streaming}
+                    "max_tokens": max_tokens, "stream": self.streaming}
+            seconds = self.request_seconds(max_tokens)
+            # Only pass a deadline when it is longer than the client's own.
+            deadline = {"timeout": seconds} if seconds > self.config.request_timeout else {}
             if self.streaming:
                 body["stream_options"] = {"include_usage": True}
             if self.disable_thinking and self.template_kwargs_supported:
                 body["chat_template_kwargs"] = {"enable_thinking": False}
             try:
-                data = await self.http.json(self.config.base_url.rstrip("/") + "/chat/completions", headers=self.headers(), body=body)
+                data = await self.http.json(self.config.base_url.rstrip("/") + "/chat/completions", headers=self.headers(), body=body, **deadline)
             except HTTPError as e:
                 self.journal.event(agent, "retry", str(e), attempt=attempt + 1)
                 # An overlong prompt is also an HTTP 400, and removing request features
@@ -231,7 +278,7 @@ class LLM:
                     self.disable_thinking = True
                 if not e.retryable or attempt == 2:
                     if final and partial:
-                        return self.accept(agent, partial, "interrupted", final)
+                        return self.accept(agent, partial, "interrupted", final, output_tokens)
                     raise
                 await asyncio.sleep(max(e.retry_after, 2 ** attempt))
                 continue
@@ -246,29 +293,38 @@ class LLM:
             self.peak_prompt_tokens = max(self.peak_prompt_tokens, int(prompt_used) if measured else self.prompt_tokens(messages))
             if measured:
                 self.observe(messages, prompt_used)
+            # A cut-off JSON action cannot be used, so give the model room to finish it.
+            if content and structured and finish_reason == "length" and attempt < 2 and max_tokens < self.output_cap():
+                grown = min(self.output_cap(), max_tokens * 2)
+                self.journal.event(agent, "retry", f"Reply was cut off at the {max_tokens}-token output limit; retrying with {grown}", attempt=attempt + 1)
+                output_tokens = grown
+                continue
             if content and finish_reason == "interrupted" and attempt < 2:
                 partial = max(partial, content, key=len)
                 self.journal.event(agent, "retry", f"Reply was cut off after {len(content)} characters", attempt=attempt + 1)
                 continue
             if content:
-                return self.accept(agent, max(partial, content, key=len), finish_reason, final)
+                return self.accept(agent, max(partial, content, key=len), finish_reason, final, max_tokens)
             reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
             diagnosis = f"finish_reason={finish_reason}, reasoning_chars={len(reasoning)}, max_tokens={output_tokens}"
             self.journal.event(agent, "llm_retry", f"Unusable model reply ({diagnosis}); retrying without reasoning and with more output tokens", attempt=attempt + 1)
             self.disable_thinking = True
             output_tokens *= 2
         if final and partial:
-            return self.accept(agent, partial, "interrupted", final)
+            return self.accept(agent, partial, "interrupted", final, output_tokens)
         raise ValueError(f"Model returned empty/non-text content ({diagnosis})")
 
-    def accept(self, agent, content, finish_reason, final):
+    def accept(self, agent, content, finish_reason, final, output_tokens=0):
         if final and finish_reason in ("length", "interrupted"):
             content += "\n\n> **This draft was cut off before the model finished.** Increase --max-output-tokens or --request-timeout and resume to regenerate it."
-        self.journal.event(agent, "llm_response", "Received model response", content=content, finish_reason=finish_reason, total_tokens=self.tokens)
-        return content
+        self.journal.event(agent, "llm_response", "Received model response" + (" (cut off)" if finish_reason in ("length", "interrupted") else ""),
+                           content=content, finish_reason=finish_reason, total_tokens=self.tokens)
+        return Reply(content, finish_reason, output_tokens)
 
 
 JSON_START = re.compile(r"[\[{]")
+# Models often put raw newlines and tabs inside JSON strings, especially file contents.
+DECODER = json.JSONDecoder(strict=False)
 
 
 def strip_reasoning(content):
@@ -281,11 +337,10 @@ def strip_reasoning(content):
 def extract_json(text, accept=lambda value: isinstance(value, dict)):
     """Return the first acceptable JSON value, tolerating fences and surrounding prose."""
     text = strip_reasoning(text)
-    decoder = json.JSONDecoder()
     position = 0
     while match := JSON_START.search(text, position):
         try:
-            value, position = decoder.raw_decode(text, match.start())
+            value, position = DECODER.raw_decode(text, match.start())
         except json.JSONDecodeError:
             position = match.start() + 1
             continue
@@ -295,39 +350,119 @@ def extract_json(text, accept=lambda value: isinstance(value, dict)):
 
 
 ACTION_FORMAT = 'Reply with one JSON object, for example {"tool":"search_web","args":{"query":"your search terms"}}'
+# Where models put the tool name and its arguments, most common first.
+TOOL_KEYS = ("tool", "name", "tool_name", "action", "function")
+ARG_KEYS = ("args", "arguments", "parameters", "params", "input", "tool_input", "action_input")
+# Arguments that are always text, even when they look like JSON (a file's content, say).
+TEXT_ARGS = frozenset(("content", "old", "new", "text", "command", "query", "reason", "summary", "url", "path", "name"))
+# Qwen3-Coder-style calls: <function=name><parameter=key>value</parameter></function>
+XML_CALL = re.compile(r"<function=([\w.-]+)>(.*?)(?:</function>|\Z)", re.S)
+XML_PARAMETER = re.compile(r"<parameter=([\w.-]+)>\n?(.*?)\n?(?:</parameter>|(?=<parameter=)|\Z)", re.S)
+
+
+class ActionFormatError(ValueError):
+    """A reply the agent loop could not turn into an action; the message says why."""
 
 
 def is_action(value):
-    return isinstance(value, dict) and ("tool" in value or "name" in value)
+    return isinstance(value, dict) and any(isinstance(value.get(key), str) and value[key] for key in TOOL_KEYS)
+
+
+def candidates(value, tools=None):
+    """The action objects in a parsed JSON value, unwrapping OpenAI-style tool calls."""
+    if isinstance(value, list):
+        return [action for item in value for action in candidates(item, tools)]
+    if not isinstance(value, dict):
+        return []
+    if isinstance(value.get("tool_calls"), list):
+        return candidates(value["tool_calls"], tools)
+    if isinstance(value.get("function"), dict):
+        return candidates(value["function"], tools)
+    if is_action(value):
+        return [value]
+    # {"shell": {"command": "ls"}}: the tool name as the only key.
+    if tools and len(value) == 1:
+        (name, args), = value.items()
+        if name in tools and isinstance(args, dict):
+            return [{"tool": name, "args": args}]
+    return []
 
 
 def normalize_action(item):
     """Accept the action shapes models really emit; arguments may sit beside "tool"."""
     if not is_action(item):
-        raise ValueError(ACTION_FORMAT)
+        raise ActionFormatError(ACTION_FORMAT)
     fields = dict(item)
-    tool = fields.pop("tool", None) or fields.pop("name", None)
-    args = fields.pop("args", None)
-    if args is None:
-        args = fields.pop("arguments", None)
+    key = next(key for key in TOOL_KEYS if isinstance(fields.get(key), str) and fields[key])
+    tool = fields.pop(key)
+    name = next((name for name in ARG_KEYS if name in fields), None)
+    args = fields.pop(name) if name else None
+    # Wrapper fields of OpenAI-style tool calls are not arguments.
+    if fields.get("type") == "function":
+        del fields["type"]
+    fields.pop("id", None)
     if isinstance(args, str):
         try:
-            args = json.loads(args)
+            args = DECODER.decode(args) if args.strip() else {}
         except json.JSONDecodeError:
-            raise ValueError(ACTION_FORMAT) from None
+            raise ActionFormatError(f'"args" was a string that is not JSON. {ACTION_FORMAT}') from None
     args = {} if args is None else args
-    if not isinstance(tool, str) or not isinstance(args, dict):
-        raise ValueError(ACTION_FORMAT)
-    return {"tool": tool, "args": {**fields, **args}}
+    if not isinstance(args, dict):
+        raise ActionFormatError(f'"args" must be a JSON object. {ACTION_FORMAT}')
+    return {"tool": tool.strip(), "args": {**fields, **args}}
 
 
-def parse_actions(text):
-    """Return every action in a reply: a single object or an array of them."""
+def xml_value(name, text):
+    if name in TEXT_ARGS:
+        return text
+    stripped = text.strip()
+    if re.fullmatch(r"-?\d+", stripped):
+        return int(stripped)
+    if re.fullmatch(r"-?\d+\.\d*", stripped):
+        return float(stripped)
+    if stripped in ("true", "false"):
+        return stripped == "true"
+    if stripped[:1] in "[{":
+        try:
+            return DECODER.decode(stripped)
+        except json.JSONDecodeError:
+            pass
+    return text
+
+
+def xml_actions(text):
+    return [{"tool": name, "args": {key: xml_value(key, value) for key, value in XML_PARAMETER.findall(body)}}
+            for name, body in XML_CALL.findall(text)]
+
+
+def diagnose(text):
+    """Why a reply is not an action, in words that help the model write a usable one."""
+    text = strip_reasoning(text)
+    if not text:
+        return "Your reply was empty."
+    match = JSON_START.search(text)
+    if not match:
+        return f"Your reply contained no JSON; it began: {text[:120]!r}."
     try:
-        value = extract_json(text, lambda v: is_action(v) or (isinstance(v, list) and any(is_action(x) for x in v)))
+        value, _ = DECODER.raw_decode(text, match.start())
+    except json.JSONDecodeError as error:
+        return f"Your reply was not valid JSON ({error.msg} at line {error.lineno}, column {error.colno})."
+    keys = list(value)[:6] if isinstance(value, dict) else []
+    return f'Your JSON did not name a tool (keys: {", ".join(keys) or "none"}); put the tool name in "tool".'
+
+
+def parse_actions(text, tools=None):
+    """Return every action in a reply: a single object, an array of them, or tool-call markup.
+
+    tools, when given, are the valid tool names, so {"shell": {...}} is understood too."""
+    try:
+        value = extract_json(text, lambda v: bool(candidates(v, tools)))
+        actions = candidates(value, tools)
     except ValueError:
-        raise ValueError(ACTION_FORMAT) from None
-    return [normalize_action(item) for item in (value if isinstance(value, list) else [value])]
+        actions = xml_actions(strip_reasoning(text))
+        if not actions:
+            raise ActionFormatError(f"{diagnose(text)} {ACTION_FORMAT}") from None
+    return [normalize_action(item) for item in actions]
 
 
 def parse_action(text):

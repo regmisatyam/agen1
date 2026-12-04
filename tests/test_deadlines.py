@@ -34,7 +34,7 @@ class ScenarioLLM:
         self.cancelled = []
         self.turns = 0
 
-    async def chat(self, agent, messages, final=False):
+    async def chat(self, agent, messages, final=False, **_):
         self.requests.append(agent)
         try:
             if agent == 'planner':

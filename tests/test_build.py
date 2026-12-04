@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from agen1 import memory as memory_module
 from agen1.benchmarks import Benchmarks, judge, load_manifest, parse_metrics, render, snapshot, standings
@@ -434,12 +434,52 @@ class BuildPhaseTests(Fixture):
         self.assertIn('#1 [failed]', http.prompts['lead'][1][1]['content'])
         self.assertIn('untested: ["H1"]', http.prompts['lead'][1][1]['content'])
 
-    async def test_too_many_failed_tasks_in_a_row_end_the_build(self):
-        http = Scripted([{'tool': 'shell', 'args': {'command': 'false'}}] * 9,
+    async def test_failed_tasks_do_not_end_the_build(self):
+        # Four tasks in a row fail (the same failing command three times each), then one succeeds.
+        http = Scripted([{'tool': 'shell', 'args': {'command': 'false'}}] * 12,
                         lead=[json.dumps({'tasks': [{'title': f'try {i}', 'instructions': 'run it'}]}) for i in range(5)])
-        summary = await self.engine(http, max_restarts=1).run()
-        self.assertEqual(summary['build']['restarts'], 2)
-        self.assertIn('2 failed tasks in a row', summary['build']['builder'])
+        engine = self.engine(http, max_restarts=1)
+        engine.pause = AsyncMock()
+        summary = await engine.run()
+        tasks = json.loads((self.directory / 'tasks.json').read_text())
+        self.assertEqual([t['outcome'] for t in tasks[:5]], ['failed'] * 4 + ['done'])
+        self.assertNotIn('failed tasks in a row', summary['build']['builder'])
+        # Past --max-restarts failures in a row the build backs off before planning again.
+        self.assertEqual([call.args[0] for call in engine.pause.await_args_list[:3]], [15, 30, 60])
+        self.assertIn('The last 2 tasks failed', http.prompts['lead'][2][1]['content'])
+        # A failed task reports what it was doing, so the next plan can differ.
+        self.assertIn('Last actions: shell(false) -> exit 1', tasks[0]['report'])
+
+    async def test_cut_off_and_malformed_replies_get_specific_feedback(self):
+        content = 'x = 1\n' * 50
+        cut_off = {'choices': [{'message': {'content': '{"tool":"write_file","args":{"path":"big.py","content":"' + content[:80]}, 'finish_reason': 'length'}],
+                   'usage': {'total_tokens': 50}}
+
+        class Server(Scripted):
+            sent, seen = [], []
+
+            async def json(self, url, **kwargs):
+                body = kwargs.get('body') or {}
+                if url.endswith('/chat/completions') and 'You are an engineer in' in body['messages'][0]['content']:
+                    self.sent.append(body['max_tokens'])
+                    self.seen.append(body['messages'])
+                    if len(self.sent) <= 3:
+                        return cut_off
+                    if len(self.sent) == 4:
+                        return reply('<tool_call>\n<function=write_file>\n<parameter=path>\nbig.py\n</parameter>\n<parameter=content>\n' + content + '</parameter>\n</function>\n</tool_call>')
+                return await super().json(url, **kwargs)
+        http = Server([{'tool': 'finish', 'args': {'reason': 'written in parts'}}])
+        engine = self.engine(http, max_output_tokens=1024, context_limit=200000)
+        await engine.run()
+        # A cut-off reply is regenerated with more room, then the agent is told why it failed.
+        self.assertEqual(http.sent[:3], [1024, 2048, 4096])
+        retry = http.seen[3]
+        self.assertTrue(all('"content":"x = 1' not in m['content'] for m in retry if m['role'] == 'assistant'), 'the broken reply is not kept')
+        self.assertIn('cut off at the output limit', retry[-1]['content'])
+        self.assertIn('append_file', retry[-1]['content'])
+        # Qwen-style XML tool calls are understood.
+        self.assertEqual((self.directory / 'project' / 'big.py').read_text(), content.rstrip('\n'))
+        self.assertIn('was cut off', ' '.join(e['summary'] for e in self.events('error')))
 
     async def test_polling_a_growing_log_is_not_a_loop(self):
         poll = {'tool': 'process_status', 'args': {'name': 'job'}}
@@ -452,13 +492,14 @@ class BuildPhaseTests(Fixture):
         tasks = json.loads((self.directory / 'tasks.json').read_text())
         self.assertEqual((tasks[0]['outcome'], tasks[0]['report']), ('done', 'watched the job'))
 
-    async def test_ending_the_build_is_refused_once_while_hypotheses_are_untested(self):
+    async def test_ending_the_build_is_refused_while_work_is_left(self):
         done = lambda reason: json.dumps({'tasks': [], 'done': True, 'reason': reason})
-        http = Scripted(lead=[done('too early'), done('giving up')])
+        http = Scripted(lead=[done('too early'), done('still early'), done('really'), done('giving up')])
         engine = self.engine(http, seconds=600)
         summary = await engine.run()
         self.assertEqual(summary['build']['builder'], 'giving up')
         self.assertIn('Your previous reply ended the build, but H1 have no recorded result', http.prompts['lead'][1][1]['content'])
+        self.assertEqual(sum('Refused to end the build' in e['summary'] for e in self.events('intervention')), 3)
         self.assertIn('- **H1**: not tested in this session.', engine.fallback_paper())
 
     async def test_benchmarks_come_first_even_when_the_lead_plans_experiments_first(self):
