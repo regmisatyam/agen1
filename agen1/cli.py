@@ -187,6 +187,9 @@ async def run(config, compact=False):
     finally:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.remove_signal_handler(sig)
+        # The local store allows one client at a time, and the interactive session runs
+        # several runs in one process.
+        memory.close()
 
 
 async def resolve_context_limit(config, llm, journal):
