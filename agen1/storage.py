@@ -54,11 +54,20 @@ def shorten_notes(notes, excess):
             for note in notes]
 
 
+# Left out of the compact console view; events.jsonl and activity.md keep everything.
+CHATTER = frozenset(("llm_request", "llm_response"))
+# ANSI colours for the compact console view.
+ALERT = {"error": "31", "import_error": "31", "recovery": "33", "intervention": "33", "retry": "33", "llm_retry": "33",
+         "result": "32", "complete": "32", "paper": "32", "plan": "35", "task": "35", "hypotheses": "35", "phase": "1"}
+
+
 class Journal:
-    def __init__(self, directory, verbose=False, quiet=False):
+    def __init__(self, directory, verbose=False, quiet=False, compact=False, color=False):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.verbose, self.quiet = verbose, quiet
+        # compact: a shorter console line without raw model traffic, for the interactive session.
+        self.compact, self.color = compact, color
         self.recent = deque(maxlen=100)
         # Very short values are placeholders such as "none"; replacing every
         # occurrence of one would corrupt evidence text and the JSON logs.
@@ -85,12 +94,22 @@ class Journal:
             f.write(json.dumps(safe, ensure_ascii=False) + "\n")
         with self.activity.open("a", encoding="utf-8") as f:
             f.write(f"\n- **{now} · {agent} · {kind}** — {safe['summary']}\n")
-        if not self.quiet:
-            # Prevent tool/model output from injecting terminal escape sequences.
-            line = f"[{now}] {agent:14} {kind:15} {safe['summary']}"
-            if self.verbose and data:
-                line += "\n" + json.dumps(safe["data"], indent=2, ensure_ascii=False)
-            print(re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "?", line), flush=True)
+        if self.quiet or (self.compact and kind in CHATTER and not self.verbose):
+            return
+        # Prevent tool/model output from injecting terminal escape sequences.
+        plain = lambda text: re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "?", text)
+        if self.compact:
+            summary = plain(safe["summary"])
+            if self.color:
+                code = ALERT.get(kind)
+                line = f"\x1b[2m{now[11:19]}\x1b[0m \x1b[36m{agent:13}\x1b[0m \x1b[2m{kind:12}\x1b[0m " + (f"\x1b[{code}m{summary}\x1b[0m" if code else summary)
+            else:
+                line = f"{now[11:19]} {agent:13} {kind:12} {summary}"
+        else:
+            line = plain(f"[{now}] {agent:14} {kind:15} {safe['summary']}")
+        if self.verbose and data:
+            line += "\n" + plain(json.dumps(safe["data"], indent=2, ensure_ascii=False))
+        print(line, flush=True)
 
 
 class Store:

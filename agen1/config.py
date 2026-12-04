@@ -75,6 +75,7 @@ class Config:
     context_limit: int = 100_000
     # Compact an agent's conversation when a request would pass this share of the window.
     compact_at: float = .8
+    # Output tokens per reply; 0 sizes it from the context window (see network.auto_output_tokens).
     max_output_tokens: int = 2048
     context_chars: int = 40_000
     supervisor_interval: float = 5
@@ -115,9 +116,11 @@ class Config:
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive")
-        for name in ("workers", "llm_concurrency", "max_steps", "max_output_tokens"):
+        for name in ("workers", "llm_concurrency", "max_steps"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be positive")
+        if self.max_output_tokens < 0:
+            raise ValueError("max_output_tokens must be positive, or 0 to size it from the context window")
         if self.context_limit < 0:
             raise ValueError("context_limit must be positive, or 0 to detect it from the server")
         if not .3 <= self.compact_at <= .95:

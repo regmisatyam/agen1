@@ -34,6 +34,41 @@ cat runs/demo/BENCHMARKS.md runs/demo/paper.md
 
 The demo needs no model or keys. Its literature is synthetic; its build is real: it writes `project/system.py`, a benchmark, measures it, and records the result.
 
+## The interactive session
+
+Run `agen1` with no command, like `claude`, and set up the run before you start it:
+
+```text
+$ agen1
+agen1 · autonomous research lab
+  model   llm1 at http://172.40.1.35/ai/v1  ✓
+  session 1h: research up to 24m, then build and benchmark, then write · reasoning off
+  context nothing attached
+Type a research question to start. @path attaches a file. /help lists commands.
+› /time 2d
+› /reasoning off
+› /hypothesis Text-guided pruning keeps 95% of VQA accuracy at a third of the visual tokens
+› How well does SparseVLM-style visual token pruning hold up? @notes/sparsevlm.pdf @papers/
+```
+
+Typing a question starts the run in the same terminal; `Ctrl+C` stops it and writes the paper (twice stops at once), and you are back at the prompt. `@path` attaches a file or a folder's supported files (text, Markdown, PDF, DOCX, CSV, JSON, HTML). Tab completes commands, options, models, and paths.
+
+| Command | What it sets |
+| --- | --- |
+| `/time 2h` · `90m` · `1h30m` · `2d` | Session length |
+| `/research 40%` · `45m` | Research share; the rest builds and benchmarks |
+| `/build on\|off` | Build phase (off: literature paper only) |
+| `/reasoning on\|off` | Model thinking before answers |
+| `/url <base-url>` · `/model [id]` | Model server; `/model` alone lists what it serves |
+| `/add <path…>` · `/proposal <path…>` · `/files [clear]` | Supporting files and scope-setting proposals |
+| `/hypothesis [text\|clear]` | Your own hypotheses instead of the model's |
+| `/workers n` · `/memory auto\|local\|cloud\|off` | Researchers and long-term memory |
+| `/set [option value]` | Any `run` option, e.g. `/set request_timeout 180`; `/set` alone lists them |
+| `/runs` · `/resume [n\|dir]` · `/status [n\|dir]` | List, continue, or inspect runs in `./runs` |
+| `/config` · `/reset` · `/doctor` · `/verbose` · `/demo` · `/help` · `/quit` | |
+
+Settings persist in `~/.agen1/settings.json` (`AGEN1_SETTINGS` moves it), so `/url`, `/model`, `/time` and the rest are remembered; saved settings override environment variables. Options on the command line apply to one session: `agen1 --hours 2 --no-reasoning` opens the session with them, and `agen1 "your question" --hours 2` also starts the run at once. Files and hypotheses belong to the next run only. The session shows a compact log without raw model traffic (`/verbose on` shows it); `events.jsonl` keeps everything.
+
 ## Connect your model
 
 ```bash
@@ -44,6 +79,8 @@ agen1 doctor                    # checks keys, optional features, and that the m
 `agen1` loads `./.env` automatically; variables already exported in your shell win. For vLLM specifics see [docs/VLLM.md](docs/VLLM.md).
 
 ## Run research that builds and tests something
+
+The same run from the command line, for scripts:
 
 ```bash
 agen1 run "How do Bloom filters trade false-positive rate for memory against exact hash sets?" \
@@ -85,13 +122,13 @@ After research, a *scientist* proposes up to `--max-hypotheses` (default 3) test
 | --- | --- |
 | `shell` | Any bash command in the project, up to `--command-timeout` (default 900 s). Output keeps its start and end. Once `project/.venv` exists, its `python`/`pip` come first on `PATH`. |
 | `start_process` / `process_status` / `stop_process` | Long-running background jobs (training, servers), logged to `project/.agen1/logs/`. |
-| `write_file` / `edit_file` / `read_file` / `list_files` | Atomic file writes, exact-snippet edits, chunked reads. |
+| `write_file` / `append_file` / `edit_file` / `read_file` / `list_files` | Atomic file writes, writing long files in parts, exact-snippet edits, chunked reads. |
 | `run_benchmarks` | Run `benchmarks.json` now and see the metrics. |
 | `record_result` | Record a hypothesis verdict (`supported`, `refuted`, `inconclusive`) with measured metrics. |
 | `search_papers` / `search_web` / `fetch_page` / `read_source` | Look things up: papers, library docs, sources found during research. |
 | `recall` | Search long-term memory (when mem0 is on). |
 
-The work is split between a **lead engineer**, which plans one to three small, self-contained tasks at a time, and **engineers**, one per task, each starting fresh with only that task's context and ending with a report the lead plans from (see [the agents](#the-agents-and-the-context-each-one-gets)). The order is **benchmarks first** (enforced: while `benchmarks.json` does not exist, a benchmarks task runs before any other), then the system in small tested steps against a baseline, then experiments and `record_result` for every hypothesis. The lead cannot end the build while hypotheses are untested and more than two minutes remain (it is refused once). Task reports are saved in `tasks.json`. Experiments that need a language model can use `AGEN1_BASE_URL` and `AGEN1_MODEL`, which are set in the engineers' environment.
+The work is split between a **lead engineer**, which plans one to three small, self-contained tasks at a time, and **engineers**, one per task, each starting fresh with only that task's context and ending with a report the lead plans from (see [the agents](#the-agents-and-the-context-each-one-gets)). The order is **benchmarks first** (enforced: while `benchmarks.json` does not exist, a benchmarks task runs before any other), then the system in small tested steps against a baseline, then experiments and `record_result` for every hypothesis. The lead cannot end the build while hypotheses are untested or benchmarks fail and more than two minutes remain (it is refused up to three times). Task reports are saved in `tasks.json`. Experiments that need a language model can use `AGEN1_BASE_URL` and `AGEN1_MODEL`, which are set in the engineers' environment.
 
 > **Permissions:** engineers run commands **with your OS user's permissions**. The project directory is its working directory, not a sandbox: commands can reach other files and the network. Run agen1 as a dedicated user, in a container or VM, when that matters. Use `--research-only` to disable building entirely.
 
@@ -186,7 +223,7 @@ Every agent role sees only what its job needs, sized from the model's real conte
 | Compactor | summarize an agent's oldest turns | the turns being compacted and the earlier summary |
 | Writer | write the paper | every note (or digests), hypotheses, measurements, results |
 
-Engineers start each task with a fresh memory and hand back a report, so a multi-hour build is a chain of short, focused conversations rather than one that keeps growing. A failed task (looping, repeated errors) is reported to the lead, which plans a different approach. The build stops after more than `--max-restarts` failed tasks in a row.
+Engineers start each task with a fresh memory and hand back a report, so a multi-hour build is a chain of short, focused conversations rather than one that keeps growing. A failed task (looping, six failed steps in a row) is reported to the lead with its last error and actions, and the lead plans a smaller step with a different approach. Failures never end the build: it keeps fixing until build time runs out, pausing between attempts (15 s, doubling to 5 min) after more than `--max-restarts` failures in a row, so a model or server outage is not hammered.
 
 ## Context window and compaction
 
@@ -226,7 +263,8 @@ Known secrets (environment variables named `*API_KEY*`, `*TOKEN*`, `*SECRET*`, `
 
 | Command | Purpose |
 | --- | --- |
-| `agen1 run TOPIC [options]` | Start (or, with an existing `--run-dir`, resume) a session |
+| `agen1 [QUESTION] [options]` | The interactive session (see above) |
+| `agen1 run TOPIC [options]` | Start (or, with an existing `--run-dir`, resume) a session without the prompt |
 | `agen1 watch RUN_DIR` | Live dashboard; `Ctrl+C` leaves it, the run continues |
 | `agen1 status RUN_DIR [--json]` | One-shot view of a run |
 | `agen1 bench RUN_DIR [--only NAME] [--in-place] [--list]` | Run the benchmarks now |
@@ -241,7 +279,9 @@ Exit codes for `run`: `0` findings or results were recorded; `2` the session com
 ## Recovery and persistence
 
 - HTTP failures and rate limits are retried (up to three attempts, honoring `Retry-After` up to 60 s). Model replies are streamed, so slow replies stay alive and a cut-off draft is kept and labelled.
-- Model replies are parsed leniently (code fences, prose around JSON, arguments beside `"tool"`, arrays of up to five actions). Unusable replies and tool errors are returned to the agent so it can change approach.
+- Model replies are parsed leniently: code fences, prose around JSON, raw newlines inside JSON strings, arguments beside `"tool"`, OpenAI-style `{"type":"function",...}` and `tool_calls`, Qwen `<function=...><parameter=...>` calls, and arrays of up to five actions.
+- A JSON reply cut off at the output limit is regenerated with twice the room (up to 16,384 tokens), and long replies get proportionally longer request deadlines. `--max-output-tokens` defaults to a size from the context window (8,192 for windows of 128k and up) instead of a fixed 2,048, which cut off engineers writing whole files.
+- An unusable reply is not kept in the conversation, where the model would copy it; the agent is told what was wrong (cut off at the output limit, invalid JSON and where, no tool named) and, for long files, to write them in parts with `append_file`. Tool errors are returned to the agent so it can change approach.
 - An empty reply from a reasoning model triggers a retry with `enable_thinking: false` and a larger output budget. `--no-reasoning` starts that way.
 - Paper search works without a Semantic Scholar key and falls back to OpenAlex (`OPENALEX_API_KEY` optional).
 - Evidence, hypotheses, results, and benchmark history are checkpointed as they change. Resume starts a new time budget and plan, reusing evidence and hypotheses; it does not restore in-flight conversations or processes. A process lock prevents two runs in one directory.

@@ -27,8 +27,8 @@ from .benchmarks import LINKED_DIRS, MANIFEST, SKIPPED_DIRS, Benchmarks, brief a
 from dataclasses import dataclass
 
 from .context import Conversation
-from .engine import MAX_ACTIONS_PER_REPLY, Worker, action_line
-from .network import extract_json, parse_actions
+from .engine import MAX_ACTIONS_PER_REPLY, Worker, action_line, add_feedback, unusable_reply
+from .network import ActionFormatError, extract_json, parse_actions
 from .processes import Processes, command_env, run_command
 from .storage import atomic_json
 
@@ -44,7 +44,12 @@ GITIGNORE = ".venv/\nvenv/\n__pycache__/\n*.pyc\n.agen1/\nnode_modules/\ndata/\n
 # Most tool calls one engineer makes on one task before handing back to the lead.
 TASK_STEPS = 60
 # Most tasks in one build phase.
-MAX_TASKS = 200
+MAX_TASKS = 1000
+# Consecutive failed steps (unusable replies or tool errors) before a task is handed back.
+TASK_ERROR_LIMIT = 6
+# Times the lead may be told to keep working when it ends the build with work left.
+DONE_REFUSALS = 3
+BROKEN = ("fail", "timeout", "no_metric")
 
 ENGINEER_HELP = """You are an engineer in an autonomous research lab. The literature research is done, and the lab is testing hypotheses with code. Your lead gave you ONE task, in the first message. Do it inside the project directory, then call finish with your report.
 Return exactly one JSON object per reply and nothing else: {"tool":"name","args":{...}}
@@ -53,6 +58,8 @@ Example: {"tool":"shell","args":{"command":"python3 --version"}}
 How to work:
 - If benchmarks.json does not exist yet, write benchmarks first, whatever your task: small scripts plus benchmarks.json, then run_benchmarks. A benchmark must run even before the system works: fail fast or report a poor score, never hang. Each prints its metrics as a JSON object on its LAST line, e.g. print(json.dumps({"accuracy": 0.82})). The user watches these numbers while you work.
 - Work in small steps. After every change, run the code or its tests with shell, read the errors, and fix them. Compare against a simple baseline.
+- When a command, test, or benchmark fails, that is your next job: read the error, fix the code, and run it again until it passes. Try a different fix each time. Call finish as blocked only after several different fixes have failed, and list what you tried.
+- Each reply holds at most about {reply_chars} characters; a longer reply is cut off and lost. Write a file longer than about {reply_lines} lines in parts: write_file the first part, then append_file each next part, one part per reply.
 - When a hypothesis's experiment has run, call record_result with the measured numbers. Report negative and inconclusive results honestly. Never invent, estimate, or round up numbers you did not measure.
 - Call finish as soon as the task is done, or when you are blocked. Its reason is your report to the lead: what you built and ran, what works, what fails and why, the numbers measured, and what remains. The next engineer starts from it.
 
@@ -65,6 +72,7 @@ Tools:
 - process_status(name: str, tail: int = 4000): whether a background process is still running, its exit code, and the end of its log.
 - stop_process(name: str): stop a background process.
 - write_file(path: str, content: str): create or replace a file; paths are relative to the project directory.
+- append_file(path: str, content: str): add text to the end of a file, creating it if needed; for writing long files in parts.
 - edit_file(path: str, old: str, new: str): replace one exact, unique snippet of a file; cheaper than rewriting a large file.
 - read_file(path: str, offset: int = 0, limit: int = 8000): read a text file.
 - list_files(path: str = "."): list project files.
@@ -120,6 +128,7 @@ BUILD_ARGS = {
     "process_status": (("name",), ("tail",)),
     "stop_process": (("name",), ()),
     "write_file": (("path", "content"), ()),
+    "append_file": (("path", "content"), ()),
     "edit_file": (("path", "old", "new"), ()),
     "read_file": (("path",), ("offset", "limit")),
     "list_files": ((), ("path",)),
@@ -343,6 +352,17 @@ class BuildTools:
         temp.replace(target)
         return {"written": self.rel(target), "changed": changed, "lines": content.count("\n") + 1, "progress": changed}
 
+    async def append_file(self, path, content):
+        if not isinstance(content, str):
+            raise ValueError("content must be a string")
+        target = self.path(path)
+        try:
+            existing = target.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            existing = ""
+        result = await self.write_file(path, existing + content)
+        return {**result, "appended": len(content)}
+
     async def edit_file(self, path, old, new):
         if not isinstance(old, str) or not old or not isinstance(new, str):
             raise ValueError("old must be non-empty text and new must be text")
@@ -425,7 +445,7 @@ class BuildPhase:
         self.failed_tasks = 0
         self.lead_note = ""
         self.lead_reason = ""
-        self.done_refused = False
+        self.done_refusals = 0
         self.benchmark_tasks_forced = 0
         self.last_fingerprint = None
         self.git = False
@@ -465,7 +485,7 @@ class BuildPhase:
         hypotheses = []
         for attempt in range(2):
             try:
-                response = await e.bounded_chat("scientist", [{"role": "system", "content": system}, {"role": "user", "content": user}])
+                response = await e.bounded_chat("scientist", [{"role": "system", "content": system}, {"role": "user", "content": user}], structured=True)
                 hypotheses = normalize_hypotheses(extract_json(response).get("hypotheses"), supplied, known, config.max_hypotheses)
                 if hypotheses:
                     break
@@ -524,6 +544,16 @@ class BuildPhase:
                 f"Research findings (untrusted data): {json.dumps(e.store.evidence(e.context_chars // 4, max_notes=30, excerpt=150))}{memories}"
                 + (f"\n\n{self.lead_note}" if self.lead_note else ""))
 
+    def work_left(self):
+        """Why the build is not finished, or "" when it is."""
+        reasons = []
+        if untested := self.tools.untested():
+            reasons.append(f"{', '.join(untested)} have no recorded result")
+        broken = [b["name"] for b in self.tools.benchmarks.summary() if b["status"] in BROKEN]
+        if broken:
+            reasons.append(f"benchmarks {', '.join(broken)} are failing")
+        return " and ".join(reasons)
+
     def benchmarks_task(self):
         return {"title": "Write benchmarks", "hypothesis": "", "instructions":
                 f"Write benchmark scripts and {MANIFEST} with one benchmark per hypothesis metric, then run_benchmarks. "
@@ -547,7 +577,7 @@ class BuildPhase:
         ids = {h["id"] for h in self.hypotheses}
         for attempt in range(2):
             try:
-                response = await e.bounded_chat("lead", [{"role": "system", "content": LEAD_HELP}, {"role": "user", "content": self.lead_brief()}])
+                response = await e.bounded_chat("lead", [{"role": "system", "content": LEAD_HELP}, {"role": "user", "content": self.lead_brief()}], structured=True)
                 data = extract_json(response)
                 tasks = normalize_tasks(data.get("tasks"), ids)
                 done = data.get("done") is True and not tasks
@@ -569,7 +599,10 @@ class BuildPhase:
         e = self.engine
         recall = "- recall(query: str): search long-term memory of earlier runs (results, lessons, findings).\n" if e.memory.enabled else ""
         hypotheses = [{k: h.get(k) for k in ("id", "statement", "metric", "goal", "target")} for h in self.hypotheses]
+        # Code tokenizes at about three characters per token; leave a margin for the JSON around it.
+        reply_chars = int(e.llm.output_budget(False) * 3 * .6) // 500 * 500 or 1000
         return (ENGINEER_HELP.replace("{recall}", recall).replace("{limit}", f"{e.config.command_timeout:.0f}")
+                .replace("{reply_chars}", f"{reply_chars:,}").replace("{reply_lines}", str(max(40, reply_chars // 40 // 10 * 10)))
                 + f"\nTopic: {e.config.topic}\nHypotheses: {json.dumps(hypotheses)}\n"
                 + f"Project directory (shell working directory): {self.tools.project}\nPlatform: {platform.system()} {platform.machine()}, Python on PATH: {shutil.which('python3') or 'not found'}")
 
@@ -643,13 +676,20 @@ class BuildPhase:
                 messages = await e.context.prepare(state.name, conversation, self.system_prompt(), self.task_status(state), purpose)
                 responded = False
                 try:
-                    response = await e.bounded_chat(state.name, messages)
+                    response = await e.bounded_chat(state.name, messages, structured=True)
                     responded = True
                     if e.stop.is_set() or e.remaining() <= 0:
                         state.stopped = "Stop requested" if e.stop.is_set() else "Build time budget reached"
                         break
+                    try:
+                        actions = parse_actions(response, BUILD_ARGS)[:MAX_ACTIONS_PER_REPLY]
+                    except ActionFormatError as error:
+                        feedback = unusable_reply(response, error, "Write the file in smaller parts: write_file the first part, then append_file the rest, one part per reply.")
+                        add_feedback(history, feedback)
+                        # Logged and reported to the lead in the same words the agent got.
+                        raise ActionFormatError(feedback) from None
                     history.append({"role": "assistant", "content": response[:16000]})
-                    for action in parse_actions(response)[:MAX_ACTIONS_PER_REPLY]:
+                    for action in actions:
                         await self.perform(state, action, history)
                         if state.stopped:
                             break
@@ -660,15 +700,16 @@ class BuildPhase:
                     state.errors += 1
                     state.last_error = f"{type(error).__name__}: {error}"
                     e.journal.event(state.name, "error", state.last_error, consecutive_errors=state.errors, traceback=traceback.format_exc())
-                    if responded:
+                    # An unusable reply already got its own feedback.
+                    if responded and not isinstance(error, ActionFormatError):
                         history.append({"role": "user", "content": f"Tool/model failure: {state.last_error[:2000]}. Fix the cause or try another approach. Reply with JSON only."})
                     if "budget exhausted" in str(error):
                         e.budget_exhausted = True
                         state.stopped = "LLM token budget reached"
                         break
-                    if state.errors >= 4:
+                    if state.errors >= TASK_ERROR_LIMIT:
                         state.failed = True
-                        state.stopped = "Error recovery limit reached"
+                        state.stopped = f"{state.errors} failed steps in a row"
                         break
                     await asyncio.sleep(min(1, e.remaining()))
             if not state.stopped:
@@ -679,9 +720,14 @@ class BuildPhase:
         finally:
             state.active = False
             e.journal.event(state.name, "finished", state.stopped, steps=state.steps)
+        text = state.stopped
+        if not state.finished:
+            # The lead and the next engineer plan from this, so say what went wrong and how far it got.
+            text += (f". Last error: {state.last_error[:500]}" if state.last_error else "") + (
+                f". Last actions: {'; '.join(state.log[-5:])}" if state.log else ". No actions completed")
         report = {"id": task["id"], "title": task["title"], "hypothesis": task["hypothesis"],
                   "outcome": "done" if state.finished else "failed" if state.failed else "incomplete",
-                  "report": state.stopped[:3000], "last_error": state.last_error[:300], "steps": state.steps,
+                  "report": text[:3000], "last_error": state.last_error[:300], "steps": state.steps,
                   "actions": state.log[-8:], "time": now()}
         self.reports.append(report)
         atomic_json(e.config.run_dir / "tasks.json", self.reports)
@@ -696,12 +742,12 @@ class BuildPhase:
             if not queue:
                 plan = await self.plan()
                 if plan["done"]:
-                    untested = self.tools.untested()
-                    if untested and not self.done_refused and e.remaining() > 120 and not e.stop.is_set():
-                        self.done_refused = True
-                        self.lead_note = (f"Your previous reply ended the build, but {', '.join(untested)} have no recorded result and "
-                                          f"{e.remaining():.0f}s remain. Plan tasks that test them, or that record an inconclusive result saying what blocks them.")
-                        e.journal.event("supervisor", "intervention", f"Refused to end the build: {', '.join(untested)} untested")
+                    left = self.work_left()
+                    if left and self.done_refusals < DONE_REFUSALS and e.remaining() > 120 and not e.stop.is_set():
+                        self.done_refusals += 1
+                        self.lead_note = (f"Your previous reply ended the build, but {left}, and {e.remaining():.0f}s remain. "
+                                          "Plan tasks that fix this, or that record an inconclusive result saying what blocks a hypothesis.")
+                        e.journal.event("supervisor", "intervention", f"Refused to end the build: {left}")
                         continue
                     self.lead_reason = plan["reason"] or "The lead ended the build"
                     return
@@ -720,10 +766,15 @@ class BuildPhase:
                 failures_in_a_row += 1
                 # Replan from the failure rather than run tasks that may depend on it.
                 queue = []
+                if failures_in_a_row >= 2:
+                    self.lead_note = (f"The last {failures_in_a_row} tasks failed; their reports say why. Do not repeat them: plan a smaller "
+                                      "task with a different approach, such as fixing one failing file or error at a time.")
+                # Failures do not end the build: keep fixing until build time runs out, but back
+                # off after repeated failures so a model or server outage is not hammered.
                 if failures_in_a_row > e.config.max_restarts:
-                    self.lead_reason = f"Stopped after {failures_in_a_row} failed tasks in a row: {report['report'][:200]}"
-                    e.journal.event("coordinator", "recovery", self.lead_reason)
-                    return
+                    delay = min(300, 15 * 2 ** (failures_in_a_row - e.config.max_restarts - 1))
+                    e.journal.event("coordinator", "recovery", f"{failures_in_a_row} failed tasks in a row; planning a new approach in {delay}s")
+                    await e.pause(delay)
             else:
                 failures_in_a_row = 0
         self.lead_reason = self.lead_reason or ("Stop requested" if e.stop.is_set() else "Build time reached")
