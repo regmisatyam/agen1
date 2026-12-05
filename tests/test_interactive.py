@@ -44,12 +44,14 @@ class InteractiveTests(unittest.TestCase):
     def test_settings_are_saved_but_command_line_options_and_demo_are_not(self):
         session, out = self.session('--workers', '5')
         for line in ('/time 2h', '/research 25%', '/reasoning off', '/build off', '/model llm1',
-                     '/url http://llm.invalid/v1', '/set request_timeout 180', '/demo on'):
+                     '/url http://llm.invalid/v1', '/set request_timeout 180', '/demo on', '/access restricted'):
             with patch.object(Session, 'check_server', return_value=True):
                 session.handle(line)
         saved = json.loads(self.settings.read_text())
         self.assertEqual(saved, {'hours': 2, 'research_time': '25%', 'no_reasoning': True, 'build': False, 'model': 'llm1',
-                                 'base_url': 'http://llm.invalid/v1', 'request_timeout': 180.0})
+                                 'base_url': 'http://llm.invalid/v1', 'request_timeout': 180.0, 'access': 'restricted'})
+        self.assertIn('restricted access', session.plan_line())
+        self.assertNotIn('allow_shell', session.actions, 'older spellings are not settings')
         self.assertEqual(session.options['workers'], 5)
         later, _ = self.session()
         self.assertEqual((later.options['hours'], later.options['model'], later.options['no_reasoning']), (2, 'llm1', True))

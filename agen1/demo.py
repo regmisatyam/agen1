@@ -114,13 +114,17 @@ class DemoHTTP:
             elif 'Write a rigorous' in system:
                 sid = re.search(r'"(S[0-9a-f]{10})"', messages[1]['content']).group(1)
                 content = f'# Offline demonstration paper\n\n## Abstract\nThis is synthetic demonstration data, not real research.\n\n## Method\nAn offline transport supplied a fictional source.\n\n## Findings\nThe demo exercised retrieval and note-taking [{sid}].\n\n## Limitations\nNo scientific conclusions may be drawn.\n\n## Conclusion\nThe workflow executed successfully.'
-                evidence_text, _, experiments_text = messages[1]['content'].split('Evidence: ', 1)[1].partition('\nExperiments: ')
+                data, _, catalog_text = messages[1]['content'].split('Evidence: ', 1)[1].partition('\nFigures and tables: ')
+                evidence_text, _, experiments_text = data.partition('\nExperiments: ')
                 evidence = json.loads(evidence_text)
                 if experiments_text:
                     experiments = json.loads(experiments_text)
                     content += '\n\n## Results (synthetic demo)\n' + '\n'.join(
                         f"- {b['name']} ({b.get('hypothesis') or 'no hypothesis'}): {b['status']}, latest {b['latest']}, measured by the engine." for b in experiments['benchmarks_measured_by_engine'])
                     content += '\n' + '\n'.join(f"- {r['hypothesis']}: {r['verdict']}." for r in experiments['recorded_results'])
+                # Each figure and table goes where its marker is.
+                for item in json.loads(catalog_text) if catalog_text else []:
+                    content += f"\n\n{item['label']} shows {item['caption'][0].lower() + item['caption'][1:]}\n\n{item['marker']}"
                 if evidence.get('materials'):
                     content += '\n\n## Supplied context (unverified)\n' + '\n'.join('- ' + m['title'] + ' [' + m['id'] + ']' for m in evidence['materials'])
             else:

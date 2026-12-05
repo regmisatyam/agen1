@@ -132,7 +132,7 @@ class MaterialTests(unittest.IsolatedAsyncioTestCase):
         paper = (self.run_dir / 'paper.md').read_text()
         self.assertIn('proposal.md', paper)
         self.assertIn('unverified', paper)
-        self.assertIn('user_proposal', paper)
+        self.assertIn('user-supplied proposal, unverified', paper)
 
     async def test_context_is_bounded_and_omitted_materials_can_be_listed(self):
         paths = [self.file(f'material-{i}.txt', f'Material {i}: ' + 'x' * 10000) for i in range(20)]

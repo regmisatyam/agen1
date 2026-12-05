@@ -117,7 +117,8 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         result = await self.tools.shell("printf 'ok'")
         self.assertEqual(result['output'], 'ok')
         self.assertEqual(result['exit_code'], 0)
-        self.config.request_timeout = .05
+        # Research shell commands are bounded by --command-timeout (at most 300 s).
+        self.config.command_timeout = .05
         with self.assertRaises(TimeoutError):
             await self.tools.shell('sleep 10')
 

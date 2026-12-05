@@ -85,8 +85,13 @@ def add_run_options(run):
                      help='Recovery rounds for failed researchers. The build phase keeps fixing failed tasks until its time ends, '
                           'pausing between attempts after this many failures in a row (default: 5)')
     run.add_argument('--no-reasoning', action='store_true', help='Ask the server to skip model reasoning from the start (chat_template_kwargs enable_thinking=false)')
-    run.add_argument('--allow-shell', action='store_true', help='Also let research agents run shell commands (the builder always can)')
-    run.add_argument('--full-access', action='store_true', help='Allow file tools outside the run directory')
+    run.add_argument('--access', choices=('full', 'restricted'), default=os.getenv('AGEN1_ACCESS', 'full'),
+                     help='full (default): research agents may also run shell commands, and file tools reach the whole computer. '
+                          'restricted: research agents get no shell and file tools stay in the run directory. '
+                          'Engineers always run shell commands with your OS permissions; neither is a sandbox')
+    # Older spellings of --access full, which is now the default.
+    run.add_argument('--allow-shell', action='store_true', help=argparse.SUPPRESS)
+    run.add_argument('--full-access', action='store_true', help=argparse.SUPPRESS)
     run.add_argument('--memory', choices=('auto', 'local', 'cloud', 'off'), default=os.getenv('AGEN1_MEMORY', 'auto'),
                      help='Long-term memory with mem0: auto uses local mem0 when installed; cloud uses MEM0_API_KEY (default: auto)')
     run.add_argument('--memory-dir', type=Path, default=None, help='Local memory store (env: AGEN1_MEMORY_DIR; default: ~/.agen1/memory)')
@@ -179,7 +184,8 @@ async def run(config, compact=False):
         if config.demo:
             journal.event('coordinator', 'demo', 'OFFLINE DEMO: all retrieved evidence is synthetic')
         if config.allow_shell:
-            journal.event('coordinator', 'permissions', 'Research agents may run shell commands with your OS permissions; this is not a sandbox')
+            journal.event('coordinator', 'permissions', 'Full access: research agents may also run shell commands with your OS permissions; this is not a sandbox '
+                          '(--access restricted, or /access restricted, turns it off)')
         if config.build:
             journal.event('coordinator', 'permissions', f'The build agent runs shell commands with your OS permissions in {config.run_dir / "project"}; this is not a sandbox')
         journal.event('coordinator', 'watch', f'Follow along from another terminal: agen1 watch {config.run_dir}')
@@ -312,6 +318,9 @@ def run_config(values):
     if not values.get('topic') and existing.exists():
         values['topic'] = json.loads(existing.read_text())['topic']
     values['topic'] = values.get('topic') or ''
+    full = values.pop('access', 'full') == 'full'
+    values['allow_shell'] = bool(values.get('allow_shell')) or full
+    values['full_access'] = bool(values.get('full_access')) or full
     config = Config(**values)
     config.validate()
     return config
@@ -327,7 +336,7 @@ def execute(config, compact=False):
         print(f'Stopped before the paper was written. Evidence so far: {config.run_dir}', file=sys.stderr)
         return 130
     print(f"Artifacts: {config.run_dir}")
-    print(f"Paper: {config.run_dir / 'paper.md'}")
+    print(f"Paper: {config.run_dir / 'paper.md'}   (with figures, ready to read or print: {config.run_dir / 'paper.html'})")
     if summary.get('build'):
         print(f"Code: {config.run_dir / 'project'}   Scoreboard: {config.run_dir / 'BENCHMARKS.md'}")
     return 0 if summary['notes'] or (summary.get('build') or {}).get('results') else 2

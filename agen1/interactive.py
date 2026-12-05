@@ -45,6 +45,7 @@ HELP = [
     ("/files [clear]", "list or clear attached files"),
     ("/hypothesis [text|clear]", "add your own hypothesis to test, list them, or clear them"),
     ("/workers [n]", "parallel literature researchers"),
+    ("/access [full|restricted]", "full: researchers also get a shell and files anywhere (engineers always have a shell)"),
     ("/memory [auto|local|cloud|off]", "long-term memory across runs (mem0)"),
     ("/set [option value]", "any run option, e.g. /set request_timeout 180; /set alone lists them"),
     ("/config", "show every setting"),
@@ -118,7 +119,8 @@ class Session:
         self.out = stdout or sys.stdout
         self.color = self.out.isatty() and not os.getenv("NO_COLOR")
         parser = run_parser()
-        self.actions = {a.dest: a for a in parser._actions if a.dest != "help"}
+        # Suppressed options are older spellings kept for scripts, not settings.
+        self.actions = {a.dest: a for a in parser._actions if a.dest != "help" and a.help != argparse.SUPPRESS}
         defaults = vars(parser.parse_args([]))
         given = vars(parser.parse_args(list(argv)))
         self.path = settings_path()
@@ -243,7 +245,7 @@ class Session:
             plan = f"{duration(total)}: research up to {research}, then build and benchmark, then write"
         else:
             plan = f"{duration(total)}: literature research and paper only"
-        return f"{plan} · reasoning {'off' if o['no_reasoning'] else 'on'}"
+        return f"{plan} · reasoning {'off' if o['no_reasoning'] else 'on'} · {o['access']} access"
 
     def attached_line(self):
         parts = []
@@ -475,6 +477,13 @@ class Session:
         self.set("workers", self.convert(self.option("workers"), arg))
         self.ok(f"{self.options['workers']} parallel researchers")
 
+    def cmd_access(self, arg):
+        if not arg:
+            return self.show("Access", self.options["access"])
+        self.set("access", self.convert(self.option("access"), arg.lower()))
+        self.ok("Full access: researchers may run shell commands and file tools reach the whole computer" if self.options["access"] == "full"
+                else "Restricted access: researchers get no shell and files stay in the run directory; engineers still run shell commands")
+
     def cmd_memory(self, arg):
         if not arg:
             return self.show("Memory", self.options["memory"])
@@ -673,6 +682,8 @@ def setup_readline(session):
             return [w for w in ("on", "off") if w.startswith(text)]
         if first == "/memory":
             return [w for w in ("auto", "local", "cloud", "off") if w.startswith(text)]
+        if first == "/access":
+            return [w for w in ("full", "restricted") if w.startswith(text)]
         return []
 
     def complete(text, state):

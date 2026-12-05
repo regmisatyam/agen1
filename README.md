@@ -30,6 +30,7 @@ pip install -e '.[all]'        # PDF reading + mem0 memory; plain `pip install -
 agen1 run "Can binary search speed up membership queries?" --demo --seconds 90 --run-dir runs/demo
 agen1 status runs/demo
 cat runs/demo/BENCHMARKS.md runs/demo/paper.md
+open runs/demo/paper.html        # the paper with its figures, in a browser
 ```
 
 The demo needs no model or keys. Its literature is synthetic; its build is real: it writes `project/system.py`, a benchmark, measures it, and records the result.
@@ -63,6 +64,7 @@ Typing a question starts the run in the same terminal; `Ctrl+C` stops it and wri
 | `/add <path…>` · `/proposal <path…>` · `/files [clear]` | Supporting files and scope-setting proposals |
 | `/hypothesis [text\|clear]` | Your own hypotheses instead of the model's |
 | `/workers n` · `/memory auto\|local\|cloud\|off` | Researchers and long-term memory |
+| `/access full\|restricted` | Full (default): research agents also get a shell, and file tools reach the whole computer |
 | `/set [option value]` | Any `run` option, e.g. `/set request_timeout 180`; `/set` alone lists them |
 | `/runs` · `/resume [n\|dir]` · `/status [n\|dir]` | List, continue, or inspect runs in `./runs` |
 | `/config` · `/reset` · `/doctor` · `/verbose` · `/demo` · `/help` · `/quit` | |
@@ -124,13 +126,16 @@ After research, a *scientist* proposes up to `--max-hypotheses` (default 3) test
 | `start_process` / `process_status` / `stop_process` | Long-running background jobs (training, servers), logged to `project/.agen1/logs/`. |
 | `write_file` / `append_file` / `edit_file` / `read_file` / `list_files` | Atomic file writes, writing long files in parts, exact-snippet edits, chunked reads. |
 | `run_benchmarks` | Run `benchmarks.json` now and see the metrics. |
-| `record_result` | Record a hypothesis verdict (`supported`, `refuted`, `inconclusive`) with measured metrics. |
-| `search_papers` / `search_web` / `fetch_page` / `read_source` | Look things up: papers, library docs, sources found during research. |
+| `record_result` | Record a hypothesis verdict (`supported`, `refuted`, `inconclusive`) with measured metrics: n, means, confidence intervals, p-values. |
+| `add_figure` / `add_table` | Put a finished plot (PNG, JPG, SVG) or results table (CSV, TSV, Markdown) in the paper, with a caption. Saved in `figures.json`; the latest version of each file is used when the paper is written. |
+| `search_papers` / `search_arxiv` / `search_web` / `fetch_page` / `download_paper` / `read_source` | Look things up: papers and their full text, library docs, sources found during research. |
 | `recall` | Search long-term memory (when mem0 is on). |
 
 The work is split between a **lead engineer**, which plans one to three small, self-contained tasks at a time, and **engineers**, one per task, each starting fresh with only that task's context and ending with a report the lead plans from (see [the agents](#the-agents-and-the-context-each-one-gets)). The order is **benchmarks first** (enforced: while `benchmarks.json` does not exist, a benchmarks task runs before any other), then the system in small tested steps against a baseline, then experiments and `record_result` for every hypothesis. The lead cannot end the build while hypotheses are untested or benchmarks fail and more than two minutes remain (it is refused up to three times). Task reports are saved in `tasks.json`. Experiments that need a language model can use `AGEN1_BASE_URL` and `AGEN1_MODEL`, which are set in the engineers' environment.
 
-> **Permissions:** engineers run commands **with your OS user's permissions**. The project directory is its working directory, not a sandbox: commands can reach other files and the network. Run agen1 as a dedicated user, in a container or VM, when that matters. Use `--research-only` to disable building entirely.
+Engineers are told to work like a published study: the hypothesis's baseline under the same conditions, a swept independent variable (for example several context lengths), at least five seeds or samples per condition when runs are short, raw per-trial results saved under `project/results/`, mean ± standard deviation with 95% confidence intervals, and a significance test against the baseline (paired t-test, Wilcoxon, or bootstrap) with its p-value and effect size. They plot results with matplotlib (error bars, baseline shown, labeled axes) and register the figures and summary tables with `add_figure` and `add_table`. The lead cannot end the build while results have no figure or table. Engineers and the scientist are told the computer's CPU, memory, and GPU (CUDA, or `mps` on Apple silicon), so they plan experiments that fit it.
+
+> **Permissions:** engineers run commands **with your OS user's permissions**: the internet, `pip`, `git clone`, model downloads, and every file your user can reach. The project directory is its working directory, not a sandbox. With `--access full` (the default) research agents can also run shell commands and file tools reach the whole computer; `--access restricted` (or `/access restricted`) takes the research agents' shell away and keeps their files in the run directory. Run agen1 as a dedicated user, in a container or VM, when that matters. Use `--research-only` to disable building entirely.
 
 ### Benchmarks you can check while it writes
 
@@ -204,7 +209,16 @@ agen1 run "How might a lid affect the cooling rate of a cup of water?" \
 3. **Research restarts**: if a researcher fails or sources remain unread, research restarts while research time remains (up to `--max-restarts`), alternating `agents-simplified` (reasoning off, smaller context) and `direct` (the engine searches and asks the model about one source at a time; if the model is down it saves labelled verbatim excerpts).
 4. **Scientist** proposes hypotheses (falls back to yours, or to one generic hypothesis, if the model fails).
 5. **Lead and engineers** build and test as described above, with automatic benchmark runs and git checkpoints. If the lead cannot produce a plan, a default task is used: benchmarks first, then the next untested hypothesis.
-6. **Writer** produces `paper.md` from every note (or analyst digests of them) plus the hypotheses, benchmark measurements, and recorded results. Citations must be real source IDs, or an honest fallback paper is assembled from the saved files instead. A hypothesis without a recorded result is reported as untested.
+6. **Writer** produces the paper from every note (or analyst digests of them) plus the hypotheses, benchmark measurements, recorded results, and figures and tables. Citations must be real source IDs, or an honest fallback paper is assembled from the saved files instead. A hypothesis without a recorded result is reported as untested. See [the paper](#the-paper).
+
+## The paper
+
+`paper.md` is written like an IEEE paper, and `paper.html` is the same paper as one self-contained page (figures embedded) to read, share, or print to PDF from a browser.
+
+- **Structure.** With experiments: Abstract, Index Terms, I. Introduction (with contributions), II. Related Work, III. Methodology, IV. Experimental Setup, V. Results, VI. Discussion, VII. Limitations and Threats to Validity, VIII. Conclusion and Future Work. A literature-only run gets a survey structure (Background, Review Method, Findings with a comparison table, Open Problems). Both end with the references, and a build adds **Appendix A. Reproducibility**: the git commit of `project/`, the computer, the agent's model and time, where every measurement is logged, and each benchmark's command.
+- **Figures and tables.** The engineers' registered figures and tables, plus ones agen1 makes from what it measured itself: a chart of each benchmark's value across its runs with the target line (`figures/benchmark-*.svg`), a table of benchmark results, and a table of hypotheses and verdicts. The writer places each with a marker where it belongs and discusses it; any it does not place go before the Discussion. Figures are numbered Fig. 1, 2, …; tables Table I, II, ….
+- **References.** The writer cites source IDs, which are checked against the retrieved sources and then numbered [1], [2], … in order of first citation. The reference list is in IEEE style, built from the search APIs' metadata: authors as initials and surname (et al. after six), “Title,” *Venue*, vol., no., pp., year, and DOI, or arXiv number, or for web pages the site, access date, and URL. Only cited sources are listed; each keeps its source ID in an HTML comment, so it can be traced to `sources.json`.
+- Researchers have `search_arxiv` besides Semantic Scholar, OpenAlex, and Brave, and `download_paper` fetches full text for any arXiv or open-access paper, so findings can come from methods and results sections rather than abstracts.
 
 ## The agents, and the context each one gets
 
@@ -242,7 +256,8 @@ Engineers start each task with a fresh memory and hand back a report, so a multi
 
 | File | Contents |
 | --- | --- |
-| `paper.md` | The research paper (or an explicit fallback) with references |
+| `paper.md`, `paper.html` | The research paper (or an explicit fallback) with figures, tables, and IEEE references; the HTML is self-contained |
+| `figures/`, `figures.json` | The paper's figures, and the figures and tables the engineers registered |
 | `BENCHMARKS.md` | Live benchmark scoreboard |
 | `benchmarks/history.jsonl`, `benchmarks/latest.json` | Every benchmark run: status, metrics, output tail, trigger |
 | `hypotheses.json` | Hypotheses with experiment, baseline, metric, goal, citations |
@@ -272,7 +287,7 @@ Known secrets (environment variables named `*API_KEY*`, `*TOKEN*`, `*SECRET*`, `
 | `agen1 add-material --run-dir DIR --proposal/--material FILE` | Import files into a stopped run |
 | `agen1 doctor` | Check keys, optional features, and model connectivity |
 
-Main `run` options: `--hours`/`--seconds`, `--research-time`, `--research-only`, `--hypothesis`, `--max-hypotheses`, `--command-timeout`, `--bench-interval`, `--base-url`, `--model`, `--workers`, `--llm-concurrency`, `--request-timeout`, `--stall-seconds`, `--max-restarts`, `--no-reasoning`, `--context-limit`, `--compact-at`, `--max-output-tokens`, `--max-tokens`, `--allow-shell` (lets *research* agents use a shell too), `--full-access` (file tools outside the run directory), `--memory*`, `--verbose`, `--demo`. See `agen1 run --help`.
+Main `run` options: `--hours`/`--seconds`, `--research-time`, `--research-only`, `--hypothesis`, `--max-hypotheses`, `--command-timeout`, `--bench-interval`, `--base-url`, `--model`, `--workers`, `--llm-concurrency`, `--request-timeout`, `--stall-seconds`, `--max-restarts`, `--no-reasoning`, `--context-limit`, `--compact-at`, `--max-output-tokens`, `--max-tokens`, `--access full|restricted` (default full: research agents also get a shell, and file tools reach the whole computer), `--memory*`, `--verbose`, `--demo`. See `agen1 run --help`.
 
 Exit codes for `run`: `0` findings or results were recorded; `2` the session completed without any; `1` configuration or execution error. None certifies scientific quality.
 
