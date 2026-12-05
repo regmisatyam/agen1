@@ -137,6 +137,8 @@ class Store:
         incoming = json.loads(self.journal.clean(json.dumps({
             "id": sid, "title": title, "url": url, "text": text[:16000], "provider": provider, **metadata})))
         old = self.state["sources"].get(sid)
+        # When the source was first retrieved: web references cite it as their access date.
+        incoming["retrieved"] = (old or {}).get("retrieved") or dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
         ranks = {"search_snippet": 0, "abstract": 1, "page_text": 2, "pdf_excerpt": 3}
         old_rank = ranks.get(old.get("evidence_type"), 0) if old else -1
         new_rank = ranks.get(incoming.get("evidence_type"), 0)

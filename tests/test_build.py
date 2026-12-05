@@ -144,9 +144,15 @@ class TimeSplitTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 Config('t', Path('.'), **bad).validate()
 
-    def test_cli_defaults_turn_on_building_and_memory(self):
+    def test_cli_defaults_turn_on_building_memory_and_full_access(self):
         args = parser().parse_args(['run', 'topic'])
         self.assertTrue(args.build)
+        from agen1.cli import run_config
+        with tempfile.TemporaryDirectory() as temp:
+            config = run_config({**vars(args), 'run_dir': Path(temp) / 'full'})
+            self.assertEqual((config.allow_shell, config.full_access), (True, True))
+            config = run_config(vars(parser().parse_args(['run', 'topic', '--access', 'restricted', '--run-dir', str(Path(temp) / 'r')])))
+            self.assertEqual((config.allow_shell, config.full_access), (False, False))
         self.assertEqual((args.research_time, args.memory, args.max_hypotheses), ('40%', 'auto', 3))
         self.assertFalse(parser().parse_args(['run', 'topic', '--research-only']).build)
         self.assertEqual(parser().parse_args(['run', 't', '--hypothesis', 'a', '--hypothesis', 'b']).hypotheses, ['a', 'b'])
@@ -346,6 +352,33 @@ class BuildToolTests(Fixture):
         self.assertTrue(slow['timed_out'])
         self.assertIn('start_process', slow['message'])
 
+    async def test_figures_and_tables_are_registered_for_the_paper(self):
+        project = self.tools.project
+        (project / 'figures').mkdir()
+        (project / 'figures' / 'sweep.png').write_bytes(b'\x89PNG first')
+        (project / 'results').mkdir()
+        (project / 'results' / 'summary.csv').write_text('method,context,mean,ci95\nbaseline,4096,0.61234567,0.02\nours,4096,0.7,0.0199\n')
+        caption = 'Retrieval accuracy against context length, method versus baseline; n = 5 seeds; error bars are 95% CIs.'
+        for args, error in (({'path': 'results/summary.csv', 'caption': caption}, 'image file'),
+                            ({'path': 'figures/missing.png', 'caption': caption}, 'does not exist'),
+                            ({'path': 'figures/sweep.png', 'caption': 'A plot'}, 'caption must say'),
+                            ({'path': 'figures/sweep.png', 'caption': caption, 'hypothesis': 'H7'}, 'hypothesis must be one of')):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                await self.tools.execute('builder', 'add_figure', args)
+        figure = await self.tools.execute('builder', 'add_figure', {'path': 'figures/sweep.png', 'caption': caption, 'hypothesis': 'h1'})
+        self.assertEqual(figure['registered'], 'figure-1')
+        self.assertEqual((self.directory / figure['file']).read_bytes(), b'\x89PNG first')
+        table = await self.tools.execute('builder', 'add_table', {'path': 'results/summary.csv', 'caption': 'Mean accuracy per method at 4,096 tokens over 5 seeds.'})
+        self.assertIn('| baseline | 4096 | 0.6123 | 0.02 |', table['preview'])
+        # Re-registering updates the entry; a later plot reaches the paper without registering again.
+        await self.tools.execute('builder', 'add_figure', {'path': 'figures/sweep.png', 'caption': caption + ' Updated.'})
+        (project / 'figures' / 'sweep.png').write_bytes(b'\x89PNG second')
+        self.tools.refresh_artifacts()
+        saved = json.loads((self.directory / 'figures.json').read_text())
+        self.assertEqual([(a['id'], a['hypothesis']) for a in saved], [('figure-1', ''), ('table-1', '')])
+        self.assertTrue(saved[0]['caption'].endswith('Updated.'))
+        self.assertEqual((self.directory / 'figures' / 'figure-1.png').read_bytes(), b'\x89PNG second')
+
     async def test_results_need_a_known_hypothesis_verdict_and_summary(self):
         self.assertEqual(self.tools.hypotheses[0]['metric'], 'speed_up_')
         self.assertEqual(self.tools.hypotheses[0]['citations'], [])
@@ -403,7 +436,23 @@ class BuildPhaseTests(Fixture):
             self.assertIn('final state of the build phase', log)
         fallback = engine.fallback_paper()
         self.assertIn('## Hypotheses', fallback)
-        self.assertIn('| speedup | H1 | pass |', fallback)
+        finished, _ = engine.finish_paper(fallback, *engine.paper_artifacts()[1:])
+        self.assertIn('| speedup | H1 | pass |', finished)
+        # A paper: numbered citations, IEEE references, figures and tables in place, an appendix, and HTML.
+        self.assertNotRegex(paper.split('## References')[0], r'\[S[0-9a-f]{10}\]')
+        self.assertRegex(paper, r'\[1\] .*Accessed: .*\[Online\]\. Available: https://')
+        self.assertIn('![Fig. 1. Benchmark speedup for H1 over 2 runs', paper)
+        self.assertLess(paper.index('Fig. 1 shows'), paper.index('![Fig. 1.'), 'the figure goes where the writer put its marker')
+        self.assertIn('**Table I.** *Benchmark results measured by the engine', paper)
+        self.assertNotIn('[[F1]]', paper)
+        self.assertIn('## Appendix A. Reproducibility', paper)
+        self.assertIn('`python3 bench/speed.py`', paper)
+        svg = (self.directory / 'figures' / 'benchmark-speedup.svg').read_text()
+        self.assertIn('target 2', svg)
+        html = (self.directory / 'paper.html').read_text()
+        self.assertIn('<img src="data:image/svg+xml;base64,', html)
+        self.assertIn('<div class="references">', html)
+        self.assertNotIn('<!--', html)
 
     async def test_unused_research_time_rolls_over_to_building(self):
         # 40% of 80s is 32s of research, leaving a 32s build share; research finishes in seconds,

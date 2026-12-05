@@ -121,11 +121,12 @@ tail -f runs/first/activity.md    # every action in plain text
 
 ```bash
 agen1 status runs/first
-cat runs/first/paper.md
+open runs/first/paper.html       # the paper with its figures and tables; print it to PDF from the browser
+cat runs/first/paper.md          # the same paper in Markdown
 cat runs/first/results.json
 ```
 
-The paper cites retrieved sources as `[Sxxxxxxxxxx]` and reports only the measurements in `benchmarks/history.jsonl` and `results.json`. It is an AI-generated draft: check the citations, the code in `project/`, and whether the benchmarks really test the hypotheses.
+The paper follows an IEEE layout (Abstract, Introduction, Related Work, Methodology, Experimental Setup, Results, Discussion, Limitations, Conclusion, References, and a reproducibility appendix). Its figures are the engineers' plots plus charts agen1 draws from the benchmark history; its tables include the measured benchmark results and the hypothesis verdicts. Citations are numbered [1], [2], … with an IEEE-style reference list; each reference keeps its source ID in an HTML comment, so you can find it in `sources.json`. The paper reports only the measurements in `benchmarks/history.jsonl` and `results.json`. It is an AI-generated draft: check the citations, the code in `project/`, and whether the benchmarks really test the hypotheses.
 
 ## 7. Longer runs, resuming, and your own hypotheses
 
@@ -183,7 +184,8 @@ Lower `--compact-at` (for example `0.5`) to keep prompts shorter and steps faste
 | --- | --- |
 | `doctor` cannot connect | Check `AGEN1_BASE_URL` (must end in `/v1`) and that the server is running and reachable from this machine. |
 | `Requested model ... is not listed` | Copy an ID from the `Available models` line into `AGEN1_MODEL`. |
-| `Model returned empty/non-text content` | Not a context-window problem. With `finish_reason=length`, a reasoning model used its whole output budget: add `--no-reasoning`, or raise `--max-output-tokens` and `--request-timeout`. With `finish_reason=stop` and reasoning on, the server's reasoning parser filed the answer as reasoning: turn reasoning off (`/reasoning off`, `--no-reasoning`) and agen1 uses that text as the answer. The `llm_retry` event in `events.jsonl` holds the text. || `ActionFormatError: Your last reply was cut off at the output limit` | The model tried to write more than one reply holds, even after a retry with twice the room. Engineers are told to write in parts with `append_file`; if it keeps happening, raise `--max-output-tokens`. |
+| `Model returned empty/non-text content` | Not a context-window problem. With `finish_reason=length`, a reasoning model used its whole output budget: add `--no-reasoning`, or raise `--max-output-tokens` and `--request-timeout`. With `finish_reason=stop` and reasoning on, the server's reasoning parser filed the answer as reasoning: turn reasoning off (`/reasoning off`, `--no-reasoning`) and agen1 uses that text as the answer. The `llm_retry` event in `events.jsonl` holds the text. |
+| `ActionFormatError: Your last reply was cut off at the output limit` | The model tried to write more than one reply holds, even after a retry with twice the room. Engineers are told to write in parts with `append_file`; if it keeps happening, raise `--max-output-tokens`. |
 | `ActionFormatError: ... not valid JSON` / `no JSON` | The model's reply was not an action. Look at the `llm_response` event before the error in `events.jsonl` to see what it wrote. |
 | Build phase skipped | Fewer than 30 seconds were left after research. Give the run more time or a smaller `--research-time`. |
 | Benchmarks show `no_metric` | The benchmark did not print its metric. It must print a JSON object on its last line, e.g. `{"accuracy": 0.9}`. |

@@ -3,10 +3,14 @@
 Nothing here is a sandbox: commands run with the OS user's permissions. The working
 directory and environment are conveniences, not isolation."""
 import asyncio
+from functools import lru_cache
 import os
 from pathlib import Path
+import platform
 import re
+import shutil
 import signal
+import subprocess
 import time
 
 
@@ -25,6 +29,28 @@ def command_env(project, extra=None):
     env["AGEN1_PROJECT"] = str(project)
     env.update(extra or {})
     return env
+
+
+@lru_cache(maxsize=1)
+def machine_summary():
+    """The computer experiments run on: for planning feasible experiments, and for the paper."""
+    system = f"macOS {platform.mac_ver()[0]}" if platform.system() == "Darwin" else f"{platform.system()} {platform.release()}"
+    parts = [f"{system} ({platform.machine()})", f"{os.cpu_count() or 1} CPU cores"]
+    try:
+        memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        parts.append(f"{memory / 2 ** 30:.0f} GB RAM")
+    except (ValueError, OSError, AttributeError):
+        pass
+    if shutil.which("nvidia-smi"):
+        try:
+            found = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+                                   capture_output=True, text=True, timeout=10).stdout.strip().splitlines()
+            parts += [f"GPU {line.strip()} (PyTorch device 'cuda')" for line in found[:8] if line.strip()]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    elif platform.system() == "Darwin" and platform.machine() == "arm64":
+        parts.append("Apple silicon GPU (PyTorch device 'mps')")
+    return ", ".join(parts)
 
 
 def kill_group(proc, sig=signal.SIGKILL):
