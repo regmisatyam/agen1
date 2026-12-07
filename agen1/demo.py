@@ -108,9 +108,20 @@ class DemoHTTP:
             if 'You are a research analyst' in system:
                 cited = re.search(r'\[(S[0-9a-f]{10})\]', messages[1]['content'])
                 return reply('Demo digest: the findings in this part concern the synthetic source' + (f' [{cited.group(1)}].' if cited else '.'))
+            if 'You are a fact-checker' in system:
+                claims = json.loads(messages[1]['content'].split('\nExperiment records: ')[0])['claims']
+                return reply(json.dumps({'checks': [{'claim': c['claim'], 'verdict': 'supported', 'problem': '', 'revision': ''} for c in claims]}))
+            if "You review a research team's progress" in system:
+                return reply(json.dumps({'answered': ['Q1', 'Q2'], 'gaps': []}))
             if 'You plan literature research' in system:
                 count = int(re.search(r'Workers: (\d+)', messages[1]['content']).group(1))
-                content = json.dumps({'assignments': [f'DEMO: examine synthetic evidence from perspective {i+1}' for i in range(count)]})
+                content = json.dumps({'goal': 'DEMO: show whether binary search beats a linear scan for membership queries, with a measured speedup.',
+                                      'deliverable': 'a measured comparison', 'study_type': 'empirical', 'domain': 'algorithms',
+                                      'questions': [{'id': 'Q1', 'question': 'How fast is binary search against a linear scan?'},
+                                                    {'id': 'Q2', 'question': 'When does sorting first pay off?'}],
+                                      'success_criteria': ['a speedup of at least 2 measured over repeated trials'],
+                                      'figures': ['the speedup across benchmark runs'],
+                                      'assignments': [{'questions': ['Q1'], 'task': f'DEMO: examine synthetic evidence from perspective {i+1}'} for i in range(count)]})
             elif 'Write a rigorous' in system:
                 sid = re.search(r'"(S[0-9a-f]{10})"', messages[1]['content']).group(1)
                 content = f'# Offline demonstration paper\n\n## Abstract\nThis is synthetic demonstration data, not real research.\n\n## Method\nAn offline transport supplied a fictional source.\n\n## Findings\nThe demo exercised retrieval and note-taking [{sid}].\n\n## Limitations\nNo scientific conclusions may be drawn.\n\n## Conclusion\nThe workflow executed successfully.'

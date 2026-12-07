@@ -17,13 +17,14 @@ import time
 from .cli import doctor, execute, run_config, run_parser
 from .config import parse_share
 from .dashboard import read_json, render
+from .refine import add_feedback, clear_feedback, load_feedback, outcomes
 from .material_worker import TEXT_FORMATS
 from .materials import extract_material
 from .network import HTTP
 
 
 # Run options that describe one run, so they are never saved.
-PER_RUN = frozenset(("topic", "proposal", "material", "hypotheses", "run_dir", "seconds"))
+PER_RUN = frozenset(("topic", "proposal", "material", "hypotheses", "run_dir", "seconds", "refine"))
 # Settings that last for this session only: the next session should not start in demo mode.
 UNSAVED = frozenset(("demo",))
 MATERIAL_FORMATS = TEXT_FORMATS | {".html", ".htm", ".pdf", ".docx"}
@@ -54,6 +55,9 @@ HELP = [
     ("<your question>", "start a run on it; Ctrl+C stops and writes the paper, twice stops at once"),
     ("/runs", "list runs in ./runs"),
     ("/resume [n|dir]", "continue a run where it stopped (default: the latest)"),
+    ("/refine [n] [focus]", "a new iteration of the latest run (or run n) that researches and builds where its paper fell short"),
+    ("/feedback [text]", "correct the latest run's agents (a wrong claim, an invented number); they see it at their next step"),
+    ("/feedback always <text>", "a correction for every run; /feedback alone lists them, /feedback clear [always] forgets them"),
     ("/status [n|dir]", "a run's dashboard: phase, hypotheses, benchmarks, recent activity"),
     ("/doctor", "check the model server, API keys, and optional features"),
     ("Other", None),
@@ -577,12 +581,72 @@ class Session:
         self.say(f"Resuming {tilde(run.resolve())}: {topic}")
         self.start(topic, run)
 
-    def start(self, question, run_dir=None):
+    def cmd_refine(self, arg):
+        words = arg.split(maxsplit=1)
+        target, focus = "", arg
+        if words and ((words[0].isdigit() and len(words[0]) <= 3) or (Path(words[0]).expanduser() / "state.json").is_file()):
+            target, focus = words[0], words[1] if len(words) > 1 else ""
+        run = self.pick(target)
+        brief = outcomes(run)
+        if not brief["has_paper"]:
+            raise ValueError(f"{run.name} has no paper yet; /resume continues it")
+        topic = (read_json(run / "state.json", {}) or {}).get("topic", "")
+        self.say(f"Refining {tilde(run.resolve())}: {topic}")
+        if brief["unsuccessful"]:
+            self.say("Where the last iteration fell short:")
+            for item in brief["unsuccessful"][:8]:
+                self.say(f"  - {item[:200]}")
+        else:
+            self.say("Everything it recorded succeeded; the new iteration strengthens and extends the study.")
+        corrections = load_feedback(run)
+        if count := len(corrections["run"]) + len(corrections["standing"]):
+            self.say(f"Its agents also get {count} correction{'s' * (count > 1)} from /feedback and fact-checking.")
+        if focus:
+            self.say(f"Focus: {focus}")
+        self.start(topic, run, refine=focus)
+
+    def feedback_run(self):
+        return self.pick("")
+
+    def cmd_feedback(self, arg):
+        words = arg.split(maxsplit=1)
+        head = words[0].lower() if words else ""
+        if head in ("always", "global"):
+            if len(words) < 2:
+                raise ValueError("Usage: /feedback always <a correction for every run>")
+            add_feedback(words[1])
+            self.ok("Saved for every run: all agents see it from now on")
+            return
+        if head == "clear":
+            if len(words) > 1 and words[1].strip().lower() in ("always", "global"):
+                clear_feedback()
+                self.ok("Forgot the standing feedback")
+            else:
+                run = self.feedback_run()
+                clear_feedback(run)
+                self.ok(f"Forgot the feedback for {run.name}")
+            return
+        if not arg:
+            runs = self.runs()
+            items = load_feedback(runs[0] if runs else None)
+            for item in items["standing"]:
+                self.say(f"  always      {item['text']}")
+            for item in items["run"]:
+                self.say(f"  {'fact-check' if item.get('source') == 'verifier' else 'you':<11} {item['text']}")
+            if not items["standing"] and not items["run"]:
+                self.say("No feedback yet. /feedback <text> corrects the latest run; /feedback always <text> corrects every run.")
+            return
+        run = self.feedback_run()
+        add_feedback(arg, run)
+        self.ok(f"Saved for {run.name}: its agents see it at their next step, even in a run going on in another terminal. "
+                "/refine starts a new iteration that acts on it")
+
+    def start(self, question, run_dir=None, refine=None):
         if not self.check_server():
             self.error(f"Cannot start: {self.server_line()}")
             self.say("Fix it with /url and /model (or /demo on for an offline run).")
             return
-        values = {**self.options, "topic": question, "run_dir": run_dir, "seconds": None,
+        values = {**self.options, "topic": question, "run_dir": run_dir, "seconds": None, "refine": refine,
                   "proposal": list(self.proposals), "material": list(self.materials), "hypotheses": list(self.hypotheses)}
         try:
             config = run_config(values)
@@ -604,7 +668,8 @@ class Session:
             self.last_run = config.run_dir
         # Attached files and hypotheses are now part of that run's evidence.
         self.materials, self.proposals, self.hypotheses = [], [], []
-        self.say(self.paint(f"Run ended (exit {code}). /status shows it, /resume continues it, or type a new question.", "2"))
+        self.say(self.paint(f"Run ended (exit {code}). /status shows it, /refine improves it where it fell short, /feedback corrects it, "
+                            "/resume continues it, or type a new question.", "2"))
 
     def cmd_clear(self, arg):
         if self.color:
@@ -653,7 +718,7 @@ def setup_readline(session):
     import atexit
     atexit.register(save)
     commands = sorted({usage.split()[0] for usage, text in HELP if usage.startswith("/")})
-    path_commands = ("/add", "/proposal", "/resume", "/status")
+    path_commands = ("/add", "/proposal", "/resume", "/status", "/refine")
 
     def paths(prefix):
         expanded = os.path.expanduser(prefix)

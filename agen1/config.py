@@ -105,6 +105,9 @@ class Config:
     memory_user: str = "agen1"
     memory_infer: bool = False
     memory_config: Path | None = None
+    # Refine an existing run: research and build again where its last paper fell short. The text
+    # (possibly empty) is the user's focus for the new iteration; None means a normal run.
+    refine: str | None = None
 
     def research_seconds(self):
         return parse_share(self.research_time, self.hours * 3600)

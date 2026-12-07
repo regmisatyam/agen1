@@ -19,6 +19,7 @@ from .demo import DemoHTTP
 from .engine import Engine
 from .memory import INSTALL_HINT, Memory, memory_dir, open_backend
 from .network import DEFAULT_CONTEXT_LIMIT, HTTP, LLM, auto_output_tokens
+from .refine import add_feedback, clear_feedback, load_feedback, standing_path
 from .storage import Journal, Store
 from .tools import Tools
 
@@ -28,7 +29,7 @@ DEFAULT_MODEL = 'qwen2.5:14b'
 
 
 DESCRIPTION = 'Autonomous, local-first research lab: literature research, then code, benchmarks, and a paper'
-COMMANDS = ('run', 'add-material', 'status', 'watch', 'bench', 'memory', 'doctor')
+COMMANDS = ('run', 'add-material', 'status', 'watch', 'bench', 'feedback', 'memory', 'doctor')
 
 
 def run_parser():
@@ -57,6 +58,10 @@ def add_run_options(run):
                      help='Time for literature research: a share like 40%% or a duration like 45m, 1.5h, 900s. '
                           'The rest of the session builds and runs the system; unused research time rolls over to building (default: 40%%)')
     run.add_argument('--research-only', dest='build', action='store_false', help='Skip the build phase: research and write a literature paper only')
+    run.add_argument('--refine', nargs='?', const='', default=None, metavar='FOCUS',
+                     help='Refine the run in --run-dir: archive its paper, then research and build again where it fell short '
+                          '(refuted, inconclusive, or untested hypotheses, failed benchmarks, open problems, corrections). '
+                          'Optional text says what to focus on')
     run.add_argument('--hypothesis', dest='hypotheses', action='append', default=[], help='Your own hypothesis to build and test; repeat for several. Otherwise the model proposes them')
     run.add_argument('--max-hypotheses', type=int, default=3, help='Most hypotheses the model may propose (default: 3)')
     run.add_argument('--command-timeout', type=float, default=900, help='Longest single build shell command in seconds; background processes are unlimited (default: 900)')
@@ -118,6 +123,11 @@ def add_commands(commands):
     bench.add_argument('--only', action='append', default=[], metavar='NAME', help='Run only this benchmark; repeat for several')
     bench.add_argument('--in-place', action='store_true', help='Run in project/ itself instead of a snapshot copy')
     bench.add_argument('--list', action='store_true', help='List the benchmark definitions without running them')
+    feedback = commands.add_parser('feedback', help="Correct a run's agents, e.g. a claim its sources do not support; they see it at their next step")
+    feedback.add_argument('run_dir', type=Path, nargs='?', help='The run to correct; leave out with --always')
+    feedback.add_argument('text', nargs='?', help='The correction; leave out to list the feedback')
+    feedback.add_argument('--always', metavar='TEXT', help='A correction for every run, now and later')
+    feedback.add_argument('--clear', action='store_true', help="Forget the run's feedback (or, without a run, the standing feedback)")
     memory = commands.add_parser('memory', help='Search or add to long-term memory (mem0)')
     memory.add_argument('action', choices=('search', 'add', 'list'))
     memory.add_argument('text', nargs='?', help='Query for search; memory text for add')
@@ -307,6 +317,33 @@ async def memory_command(args):
     return 0
 
 
+def feedback_command(args):
+    if args.always:
+        add_feedback(args.always)
+        print(f'Saved for every run in {standing_path()}.')
+        return 0
+    directory = run_directory(args.run_dir) if args.run_dir else None
+    if args.clear:
+        clear_feedback(directory)
+        print('Cleared ' + (f'the feedback of {directory}' if directory else 'the standing feedback') + '.')
+        return 0
+    if args.text:
+        if directory is None:
+            raise ValueError('Give the run directory, then the correction')
+        add_feedback(args.text, directory)
+        print(f'Saved. The agents of {directory} see it at their next step; '
+              f'agen1 run --run-dir {directory} --refine starts a new iteration that acts on it.')
+        return 0
+    items = load_feedback(directory)
+    for item in items['standing']:
+        print(f"- (always) {item['text']}")
+    for item in items['run']:
+        print(f"- ({'fact-check' if item.get('source') == 'verifier' else 'you'}, {item['time'][:10]}) {item['text']}")
+    if not items['standing'] and not items['run']:
+        print('No feedback yet.')
+    return 0
+
+
 def run_config(values):
     """A validated Config from run options (argparse dests), resuming the topic of an existing run directory."""
     values = dict(values)
@@ -318,6 +355,8 @@ def run_config(values):
     if not values.get('topic') and existing.exists():
         values['topic'] = json.loads(existing.read_text())['topic']
     values['topic'] = values.get('topic') or ''
+    if values.get('refine') is not None and not existing.exists():
+        raise ValueError('--refine continues an existing run: give --run-dir of a finished or stopped run')
     full = values.pop('access', 'full') == 'full'
     values['allow_shell'] = bool(values.get('allow_shell')) or full
     values['full_access'] = bool(values.get('full_access')) or full
@@ -339,6 +378,9 @@ def execute(config, compact=False):
     print(f"Paper: {config.run_dir / 'paper.md'}   (with figures, ready to read or print: {config.run_dir / 'paper.html'})")
     if summary.get('build'):
         print(f"Code: {config.run_dir / 'project'}   Scoreboard: {config.run_dir / 'BENCHMARKS.md'}")
+    if not compact:
+        print(f"Refine where it fell short: agen1 run --run-dir {config.run_dir} --refine   "
+              f"Correct it: agen1 feedback {config.run_dir} \"...\"")
     return 0 if summary['notes'] or (summary.get('build') or {}).get('results') else 2
 
 
@@ -361,6 +403,8 @@ def main(argv=None):
             return watch(args)
         if args.command == 'memory':
             return asyncio.run(memory_command(args))
+        if args.command == 'feedback':
+            return feedback_command(args)
         if args.command == 'add-material':
             directory = args.run_dir.expanduser().resolve()
             if not args.proposal and not args.material:

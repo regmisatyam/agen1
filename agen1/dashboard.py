@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from .benchmarks import fmt, history, standings
+from .refine import current_results, iterations, load_feedback
 
 
 COLORS = {"pass": "32", "supported": "32", "complete": "32", "below_target": "33", "inconclusive": "33", "no_metric": "33",
@@ -65,7 +66,16 @@ def render(run_dir, color=False, width=110):
     results = read_json(run_dir / "results.json", []) or []
     topic = status.get("topic") or state.get("topic") or "(no run here yet)"
     phase = status.get("phase", "not started")
-    lines = [f"agen1 · {clip(topic, width - 8)}", f"run: {run_dir}", ""]
+    lines = [f"agen1 · {clip(topic, width - 8)}", f"run: {run_dir}"]
+    goal = (read_json(run_dir / "plan.json", {}) or {}).get("goal")
+    if goal:
+        lines.append(f"goal: {clip(goal, width - 12)}")
+    refinement = read_json(run_dir / "refinement.json", {}) or {}
+    earlier = iterations(run_dir)
+    if earlier:
+        lines.append(f"iteration {earlier + 1}, refining iteration {earlier}" + (f" · focus: {clip(refinement['focus'], 60)}"
+                     if refinement.get("focus") and refinement.get("iteration") == earlier + 1 else ""))
+    lines.append("")
     if phase == "complete":
         lines.append(f"Phase: {paint('complete')} · took {duration(status.get('elapsed_seconds'))} · tokens {status.get('tokens', 0):,}")
     else:
@@ -85,11 +95,12 @@ def render(run_dir, color=False, width=110):
         lines.append("Researchers: " + "; ".join(f"{name} step {w['steps']}{' (active)' if w['active'] else ': ' + clip(w.get('reason', ''), 60)}" for name, w in workers.items()))
 
     if hypotheses:
-        latest = {r["hypothesis"]: r for r in results}
+        latest = current_results(hypotheses, results)
         lines += ["", "Hypotheses:"]
         for h in hypotheses:
             verdict = latest.get(h["id"], {}).get("verdict", "untested")
-            lines.append(f"  {h['id']} [{paint(verdict)}] {clip(h['statement'], width - 24)}")
+            revised = f" (revision {h['revision']})" if h.get("revision", 1) > 1 else ""
+            lines.append(f"  {h['id']}{revised} [{paint(verdict)}] {clip(h['statement'], width - 24 - len(revised))}")
     builder = status.get("builder")
     if builder:
         task = f"{builder.get('agent', 'builder')} on task {builder['task']}" if builder.get("task") else "lead planning"
@@ -116,6 +127,15 @@ def render(run_dir, color=False, width=110):
                 lines.append(f"  {row['name']:<{name_width}}  {label} {fmt(latest.get('value')):>10} "
                              f"{fmt(row['best']):>10} {fmt(latest.get('target')):>10}  {trend}")
             lines.append(f"  last run {records[-1]['time']} ({records[-1]['trigger']})")
+
+    check = read_json(run_dir / "verification.json", {}) or {}
+    corrections = load_feedback(run_dir)
+    if check.get("checked") or corrections["run"] or corrections["standing"]:
+        lines.append("")
+    if check.get("checked"):
+        lines.append(f"Claim check: {check['checked']} claims · {check['supported']} supported · {check['corrected']} corrected · {check['removed']} removed")
+    if corrections["run"] or corrections["standing"]:
+        lines.append(f"Corrections the agents follow: {len(corrections['run'])} for this run, {len(corrections['standing'])} for every run (agen1 feedback {run_dir})")
 
     events = recent_events(run_dir / "events.jsonl")
     if events:
