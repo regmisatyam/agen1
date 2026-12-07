@@ -265,5 +265,22 @@ class CodeReviewTests(Base):
         self.assertEqual(report['integrity']['preregistration']['hypotheses'][0]['id'], 'H1')
 
 
+
+class EngineerProsePlanTests(Base):
+    async def test_an_engineer_that_plans_in_prose_gets_its_first_step_run(self):
+        def model(body):
+            last = body['messages'][-1]['content']
+            if 'only a JSON tool call runs' in last:
+                return '{"tool":"shell","args":{"command":"echo started > started.txt"}}'
+            if sum(m['role'] == 'assistant' for m in body['messages']) == 0:
+                return 'First I will create the benchmark script, then the system, then run everything.'
+            return '{"tool":"finish","args":{"reason":"done"}}'
+        self.model = model
+        report = await BuildPhase(self.engine, self.tools).run_task({'id': 1, 'title': 'Start', 'instructions': 'Start the project.', 'hypothesis': ''})
+        self.assertEqual(report['outcome'], 'done')
+        self.assertTrue((self.project / 'started.txt').is_file())
+        self.assertEqual(report['actions'][0][:5], 'shell')
+
+
 if __name__ == '__main__':
     unittest.main()

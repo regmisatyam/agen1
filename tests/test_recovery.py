@@ -1349,3 +1349,86 @@ class PlannerTests(Fixture):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+PROSE_PLAN = ("Let me start by searching for the key sources. I need to find:\n1. PLOS paper on local orientation and evolution of foraging "
+              "(uniform vs patchy food, restricted vs extended decision making)\n2. Stable/fluctuating resources individual-based modeling "
+              "+ machine learning paper\n3. EcoSim dual-resource speciation paper\n\nLet me search for these.")
+
+
+class ProsePlanTests(Fixture):
+    """A model that answers with a plan in prose instead of a JSON tool call, as Qwen did on 2026-12-07."""
+
+    def researcher(self, follow_up):
+        bodies = []
+        def model(body):
+            bodies.append(body)
+            if 'Your assignment:' not in body['messages'][0]['content']:
+                return reply('{}')
+            last = body['messages'][-1]['content']
+            if 'only a JSON tool call runs' in last:
+                return reply(follow_up)
+            turns = sum(m['role'] == 'assistant' and m['content'] != PROSE_PLAN for m in body['messages'])
+            if turns == 0:
+                return reply(PROSE_PLAN)
+            if turns == 1:
+                return reply('{"tool":"note","args":{"text":"TOON cuts tokens against JSON.","citations":["%s"]}}'
+                             % re.search(r'"(S[0-9a-f]{10})"', last).group(1))
+            return reply('{"tool":"finish","args":{"reason":"done"}}')
+        return model, bodies
+
+    async def test_a_plan_in_prose_is_turned_into_its_first_action(self):
+        self.config.max_restarts = 0
+        model, bodies = self.researcher('{"tool":"search_papers","args":{"query":"TOON token efficiency"}}')
+        engine = self.build(Transport(model))
+        await engine.research(['Find TOON benchmarks'])
+        self.assertFalse([e for e in self.events('error') if e['agent'] == 'researcher-1'])
+        self.assertIn('asked for its first step and got search_papers', ' '.join(e['summary'] for e in self.events('recovery')))
+        research = [b for b in bodies if 'Your assignment:' in b['messages'][0]['content']]
+        self.assertTrue(research[0]['messages'][-1]['content'].endswith('and no other text.'), 'every step ends by asking for one JSON action')
+        self.assertNotIn('response_format', research[0])
+        self.assertEqual(research[1]['response_format'], {'type': 'json_object'})
+        self.assertEqual(research[1]['messages'][-2], {'role': 'assistant', 'content': PROSE_PLAN})
+        self.assertTrue(all(m['content'] != PROSE_PLAN for b in research[2:] for m in b['messages']), 'the prose plan is not kept in the history')
+        self.assertEqual(len(self.store.state['notes']), 1)
+
+    async def test_a_second_prose_reply_is_an_ordinary_format_error(self):
+        self.config.max_restarts = 0
+        model, bodies = self.researcher('Sure, I will search for the PLOS paper first.')
+        await self.build(Transport(model)).research(['Find TOON benchmarks'])
+        errors = [e for e in self.events('error') if e['agent'] == 'researcher-1']
+        self.assertIn('contained no JSON', errors[0]['summary'])
+        self.assertIn('the reply was still unusable', ' '.join(e['summary'] for e in self.events('recovery')))
+
+    async def test_json_mode_is_dropped_when_the_server_rejects_it_or_emits_only_whitespace(self):
+        for failure in ('reject', 'whitespace'):
+            with self.subTest(failure=failure):
+                bodies = []
+                async def serve(url, **kw):
+                    bodies.append(kw['body'])
+                    if 'response_format' in kw['body']:
+                        if failure == 'reject':
+                            raise HTTPError('HTTP 400 from model: response_format is not supported', False)
+                        return reply('\n' * 50, 'length')
+                    return reply('{"tool":"finish","args":{}}')
+                http = Transport(None)
+                http.json = serve
+                llm = LLM(self.config, self.journal, http)
+                llm.force_json('researcher-1')
+                self.assertEqual(await llm.chat('researcher-1', [{'role': 'user', 'content': 'q'}], structured=True), '{"tool":"finish","args":{}}')
+                self.assertEqual(('response_format' in bodies[0], 'response_format' in bodies[1]), (True, False))
+                self.assertFalse(llm.json_mode_supported)
+                await llm.chat('researcher-1', [{'role': 'user', 'content': 'q'}], structured=True)
+                self.assertNotIn('response_format', bodies[2])
+
+    async def test_unstructured_requests_never_ask_for_json(self):
+        bodies = []
+        async def serve(url, **kw):
+            bodies.append(kw['body'])
+            return reply('# A paper')
+        http = Transport(None)
+        http.json = serve
+        llm = LLM(self.config, self.journal, http)
+        llm.force_json('writer')
+        await llm.chat('writer', [{'role': 'user', 'content': 'write'}], final=True)
+        self.assertNotIn('response_format', bodies[0])

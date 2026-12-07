@@ -144,7 +144,7 @@ class DemoHTTP:
             else:
                 turns = sum(m['role'] == 'assistant' for m in messages)
                 # The status, with the shared evidence, is appended to the newest message.
-                context = json.loads(messages[-1]['content'].split('Shared evidence:\n', 1)[1])
+                context = json.JSONDecoder().raw_decode(messages[-1]['content'].split('Shared evidence:\n', 1)[1])[0]
                 supplied = context.get('materials', [])
                 if supplied and turns == 0:
                     content = json.dumps({'tool': 'read_material', 'args': {'source_id': supplied[0]['id']}})
