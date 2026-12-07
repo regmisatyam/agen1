@@ -11,7 +11,7 @@ from .benchmarks import fmt, history, load_manifest, number
 from .context import Context, Conversation
 from .figures import line_chart
 from .memory import Memory
-from .network import ActionFormatError, extract_json, parse_actions
+from .network import ActionFormatError, extract_json, has_json, parse_actions
 from .paper import (cited_ids, figure_block, ieee_date, markdown_table, number_citations, place_artifacts, references, roman,
                     table_block, to_html)
 from .processes import machine_summary
@@ -198,6 +198,12 @@ def unusable_reply(response, error, cut_off_advice):
         return (f"Your last reply was cut off at the output limit after {len(response):,} characters, so its JSON was "
                 f"incomplete and nothing ran. {cut_off_advice}")
     return f"Your last reply could not be used. {error}"
+
+
+# The last words of every agent prompt: the status before it ends in data, which models otherwise answer in prose.
+NEXT_ACTION = 'Your next reply: exactly one JSON object, {"tool":"name","args":{...}}, and no other text.'
+PLAN_TO_ACTION = ("That reply described what you will do, but only a JSON tool call runs, so nothing happened. Do the first step now. "
+                  "Reply with exactly one JSON object and no other text, for example {example}.")
 
 
 def add_feedback(history, text):
@@ -466,6 +472,24 @@ class Engine:
             state.failed = True
             state.stopped = f"No findings saved in {NOTE_LIMIT} actions"
 
+    async def act_on_plan(self, agent, messages, response, tool_args, example):
+        """A reply that plans in prose instead of calling a tool gets one immediate follow-up asking
+        for its first step as JSON: models that think aloud usually comply. The server is also asked
+        for JSON output from now on. Returns (reply, actions), or None."""
+        if not str(response).strip() or has_json(response) or getattr(response, "truncated", False) or self.stop.is_set() or self.remaining() <= 0:
+            return None
+        self.llm.force_json(agent)
+        follow = messages + [{"role": "assistant", "content": str(response)[:4000]},
+                             {"role": "user", "content": PLAN_TO_ACTION.replace("{example}", example)}]
+        try:
+            reply = await self.bounded_chat(agent, follow, structured=True)
+            actions = parse_actions(reply, tool_args)
+        except Exception as error:
+            self.journal.event(agent, "recovery", f"Asked for the first step of a plan written in prose; the reply was still unusable: {error}")
+            return None
+        self.journal.event(agent, "recovery", "The reply was a plan in prose; asked for its first step and got " + ", ".join(a["tool"] for a in actions))
+        return reply, actions
+
     async def worker(self, state):
         conversation = Conversation("Begin your assignment. After each tool result you also get a status update: "
                                     "research time left, your action log, and the evidence shared by all researchers.")
@@ -481,7 +505,7 @@ class Engine:
                           + f"\nYour assignment: {state.task}\nTopic: {self.config.topic}\n"
                           f"Shell enabled: {self.config.allow_shell}. Full file access: {self.config.full_access}.{self.recovery_hint}")
                 status = (f"Research time remaining: {self.remaining():.0f}s.\n{self.action_log(state)}"
-                          f"Shared evidence:\n{json.dumps(self.store.evidence(self.context_chars // 5, excerpt=300))}")
+                          f"Shared evidence:\n{json.dumps(self.store.evidence(self.context_chars // 5, excerpt=300))}\n\n{NEXT_ACTION}")
                 messages = await self.context.prepare(state.name, conversation, system, status, f"literature researcher; assignment: {state.task}")
                 responded = False
                 try:
@@ -493,10 +517,13 @@ class Engine:
                     try:
                         actions = parse_actions(response, TOOL_ARGS)[:MAX_ACTIONS_PER_REPLY]
                     except ActionFormatError as error:
-                        feedback = unusable_reply(response, error, "Keep each reply to one short action, and notes under 1,500 characters.")
-                        add_feedback(history, feedback)
-                        # Logged and reported to the lead in the same words the agent got.
-                        raise ActionFormatError(feedback) from None
+                        recovered = await self.act_on_plan(state.name, messages, response, TOOL_ARGS, '{"tool":"search_papers","args":{"query":"..."}}')
+                        if not recovered:
+                            feedback = unusable_reply(response, error, "Keep each reply to one short action, and notes under 1,500 characters.")
+                            add_feedback(history, feedback)
+                            # Logged and reported to the lead in the same words the agent got.
+                            raise ActionFormatError(feedback) from None
+                        response, actions = recovered[0], recovered[1][:MAX_ACTIONS_PER_REPLY]
                     history.append({"role": "assistant", "content": response[:12000]})
                     for action in actions:
                         await self.perform(state, action, history)

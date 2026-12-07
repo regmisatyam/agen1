@@ -29,7 +29,7 @@ from dataclasses import dataclass
 
 from . import integrity, refine
 from .context import Conversation
-from .engine import FIGURE_GUIDE, MAX_ACTIONS_PER_REPLY, Worker, action_line, add_feedback, unusable_reply
+from .engine import FIGURE_GUIDE, MAX_ACTIONS_PER_REPLY, NEXT_ACTION, Worker, action_line, add_feedback, unusable_reply
 from .network import ActionFormatError, extract_json, parse_actions
 from .paper import markdown_table
 from .processes import Processes, command_env, machine_summary, run_command
@@ -874,7 +874,7 @@ class BuildPhase:
         e = self.engine
         return (f"Build time remaining: {e.remaining():.0f}s; this task: step {state.steps} of at most {TASK_STEPS}. "
                 f"Benchmarks are re-run automatically every {e.config.bench_interval:.0f}s while files change.\n"
-                f"{e.action_log(state)}{self.project_view(60)}")
+                f"{e.action_log(state)}{self.project_view(60)}\n\n{NEXT_ACTION}")
 
     async def perform(self, state, action, history):
         e = self.engine
@@ -937,10 +937,13 @@ class BuildPhase:
                     try:
                         actions = parse_actions(response, BUILD_ARGS)[:MAX_ACTIONS_PER_REPLY]
                     except ActionFormatError as error:
-                        feedback = unusable_reply(response, error, "Write the file in smaller parts: write_file the first part, then append_file the rest, one part per reply.")
-                        add_feedback(history, feedback)
-                        # Logged and reported to the lead in the same words the agent got.
-                        raise ActionFormatError(feedback) from None
+                        recovered = await e.act_on_plan(state.name, messages, response, BUILD_ARGS, '{"tool":"shell","args":{"command":"ls"}}')
+                        if not recovered:
+                            feedback = unusable_reply(response, error, "Write the file in smaller parts: write_file the first part, then append_file the rest, one part per reply.")
+                            add_feedback(history, feedback)
+                            # Logged and reported to the lead in the same words the agent got.
+                            raise ActionFormatError(feedback) from None
+                        response, actions = recovered[0], recovered[1][:MAX_ACTIONS_PER_REPLY]
                     history.append({"role": "assistant", "content": response[:16000]})
                     for action in actions:
                         await self.perform(state, action, history)

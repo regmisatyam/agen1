@@ -111,6 +111,10 @@ class LLM:
         self.disable_thinking = config.no_reasoning
         self.template_kwargs_supported = True
         self.misfiled_seen = False
+        # Once the model answers a JSON request in prose, structured requests ask the server for
+        # JSON output (response_format json_object), unless the server rejects it.
+        self.json_mode = False
+        self.json_mode_supported = True
         # Streaming keeps bytes flowing, because some network paths stall silent
         # responses after a few seconds, and it preserves partial text.
         self.streaming = True
@@ -123,6 +127,13 @@ class LLM:
     def output_cap(self):
         """The most output tokens a retry of a cut-off structured reply may ask for."""
         return max(self.output_budget(False), min(OUTPUT_CAP, self.context_limit // 4))
+
+    def force_json(self, agent):
+        """Ask the server for JSON output on structured requests from now on."""
+        if not self.json_mode and self.json_mode_supported:
+            self.json_mode = True
+            self.journal.event(agent, "recovery", "The model answered a JSON request in prose; structured requests now ask the server "
+                               "for JSON output (response_format json_object)")
 
     def thinking_off(self):
         """Whether requests ask the server to skip reasoning (and it accepts the request)."""
@@ -258,6 +269,8 @@ class LLM:
                 body["stream_options"] = {"include_usage": True}
             if self.disable_thinking and self.template_kwargs_supported:
                 body["chat_template_kwargs"] = {"enable_thinking": False}
+            if structured and self.json_mode and self.json_mode_supported:
+                body["response_format"] = {"type": "json_object"}
             try:
                 data = await self.http.json(self.config.base_url.rstrip("/") + "/chat/completions", headers=self.headers(), body=body, **deadline)
             except HTTPError as e:
@@ -272,6 +285,10 @@ class LLM:
                     messages = self.fit(agent, messages, base_output)
                     continue
                 # Drop optional request features one at a time if the server rejects them.
+                if not overflow and "HTTP 400" in str(e) and "response_format" in body:
+                    self.json_mode_supported = False
+                    self.journal.event(agent, "recovery", "The server rejected response_format json_object; asking for JSON in the prompt only")
+                    continue
                 if not overflow and "HTTP 400" in str(e) and "chat_template_kwargs" in body:
                     self.template_kwargs_supported = False
                     continue
@@ -298,6 +315,11 @@ class LLM:
             self.peak_prompt_tokens = max(self.peak_prompt_tokens, int(prompt_used) if measured else self.prompt_tokens(messages))
             if measured:
                 self.observe(messages, prompt_used)
+            # Constrained decoding can emit nothing but whitespace until the limit: stop asking for it.
+            if "response_format" in body and finish_reason == "length" and not content.strip() and attempt < 2:
+                self.json_mode_supported = False
+                self.journal.event(agent, "recovery", "JSON output mode produced only whitespace; asking for JSON in the prompt only")
+                continue
             # A cut-off JSON action cannot be used, so give the model room to finish it.
             if content and structured and finish_reason == "length" and attempt < 2 and max_tokens < self.output_cap():
                 grown = min(self.output_cap(), max_tokens * 2)
@@ -459,6 +481,11 @@ def xml_value(name, text):
 def xml_actions(text):
     return [{"tool": name, "args": {key: xml_value(key, value) for key, value in XML_PARAMETER.findall(body)}}
             for name, body in XML_CALL.findall(text)]
+
+
+def has_json(text):
+    """Whether a reply contains anything that starts like JSON."""
+    return bool(JSON_START.search(strip_reasoning(text) or ""))
 
 
 def diagnose(text):
