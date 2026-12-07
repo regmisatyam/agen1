@@ -388,6 +388,9 @@ class BuildToolTests(Fixture):
                               ({'hypothesis': 'H1', 'verdict': 'supported', 'summary': 'x' * 30, 'metrics': [1]}, 'metrics')):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, message):
                 await self.tools.execute('builder', 'record_result', args)
+        # The numbers come from what the experiment wrote, not from the engineer.
+        (self.tools.project / 'results').mkdir()
+        (self.tools.project / 'results' / 'run.json').write_text('{"speedup": 0.9}')
         recorded = await self.tools.execute('builder', 'record_result', {'hypothesis': 'h1', 'verdict': 'Refuted',
             'summary': 'Ran 100 trials against a linear baseline on synthetic data.', 'metrics': {'speedup': .9, 'note': 'n'}})
         self.assertEqual(recorded['untested'], [])
@@ -458,6 +461,14 @@ class BuildPhaseTests(Fixture):
         self.assertGreater(verification['checked'], 0)
         self.assertIn('- **Claim check:** an automated fact-checker compared', paper)
         self.assertTrue((self.directory / 'project' / 'paperfigs.py').is_file(), 'every build gets the figure toolkit')
+        # The criteria were registered before the results, the result was checked against them, and the
+        # benchmarks were reproduced in a clean copy of the committed code.
+        self.assertEqual(json.loads((self.directory / 'preregistration.json').read_text())['benchmarks']['speedup']['target'], 2)
+        self.assertEqual(results[0]['check']['met'], True)
+        reproduction = json.loads((self.directory / 'reproduction.json').read_text())
+        self.assertEqual(reproduction['benchmarks'][0]['verdict'], 'reproduced')
+        for line in ('- **Pre-registration:** 1 hypothesis was registered', '- **Reproduction:** 1 of 1 benchmarks reproduced', '| registered criteria met |'):
+            self.assertIn(line, paper)
 
     async def test_unused_research_time_rolls_over_to_building(self):
         # 40% of 80s is 32s of research, leaving a 32s build share; research finishes in seconds,

@@ -106,6 +106,22 @@ class RefineTests(Base):
         for part in ('iteration 3', 'refining iteration 2', 'focus on: larger models', 'What did not succeed', 'do not repeat', 'Results that stand'):
             self.assertIn(part, prompt)
 
+    def test_failed_integrity_checks_are_what_a_refinement_fixes(self):
+        self.write('build.json', {'results': [{'hypothesis': 'H1', 'verdict': 'supported', 'check': {'met': False, 'problems': ['benchmark acc: accuracy ≥ 0.9 was not met (measured 0.8)']}}]})
+        self.write('reproduction.json', {'benchmarks': [{'name': 'acc', 'verdict': 'not reproduced', 'original': 0.93, 'reproduced': 0.8},
+                                                        {'name': 'speed', 'verdict': 'reproduced', 'original': 2, 'reproduced': 2.1}]})
+        self.write('code_review.json', {'issues': [{'severity': 'critical', 'file': 'bench/eval.py', 'problem': 'The test set overlaps training.'},
+                                                   {'severity': 'minor', 'file': 'x.py', 'problem': 'Style.'}]})
+        self.write('preregistration.json', {'deviations': [{'benchmark': 'acc', 'field': 'target', 'registered': 0.9, 'now': 0.7, 'direction': 'looser'},
+                                                           {'benchmark': 'acc', 'field': 'target', 'registered': 0.9, 'now': 0.95, 'direction': 'stricter'}]})
+        missed = '\n'.join(refine.outcomes(self.run_dir)['unsuccessful'])
+        for part in ('H1 was recorded as supported, but the final measurements miss its registered criteria: benchmark acc',
+                     'Benchmark acc not reproduced when re-run in a clean copy', 'Code review (critical) of bench/eval.py: The test set overlaps training.',
+                     "Benchmark acc's target was changed from 0.9 to 0.7 after its first result"):
+            self.assertIn(part, missed)
+        for absent in ('speed', 'Style.', 'to 0.95'):
+            self.assertNotIn(absent, missed)
+
     def test_feedback_is_kept_per_run_and_for_every_run(self):
         refine.add_feedback('  Reference [3]   never reports 128K tokens. ', self.run_dir)
         refine.add_feedback('Reference [3] never reports 128K tokens.', self.run_dir)
