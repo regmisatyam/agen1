@@ -128,6 +128,22 @@ def render(run_dir, color=False, width=110):
                              f"{fmt(row['best']):>10} {fmt(latest.get('target')):>10}  {trend}")
             lines.append(f"  last run {records[-1]['time']} ({records[-1]['trigger']})")
 
+    registration = read_json(run_dir / "preregistration.json", {}) or {}
+    reproduction = read_json(run_dir / "reproduction.json", {}) or {}
+    review = read_json(run_dir / "code_review.json", {}) or {}
+    if registration or reproduction or review:
+        parts = []
+        if registration:
+            deviations = registration.get("deviations") or []
+            criteria = len(registration.get("benchmarks") or {})
+            parts.append(f"{criteria} {'criterion' if criteria == 1 else 'criteria'} pre-registered, {len(deviations)} deviation{'' if len(deviations) == 1 else 's'}")
+        if reproduction.get("total"):
+            parts.append(f"{reproduction['reproduced']}/{reproduction['total']} benchmarks reproduced in a clean copy")
+        if review:
+            found = review.get("issues") or []
+            parts.append(f"code review: {sum(i['severity'] in ('critical', 'major') for i in found)} serious, "
+                         f"{sum(i['severity'] == 'minor' for i in found)} minor issues")
+        lines += ["", "Integrity: " + " · ".join(parts)]
     check = read_json(run_dir / "verification.json", {}) or {}
     corrections = load_feedback(run_dir)
     if check.get("checked") or corrections["run"] or corrections["standing"]:

@@ -23,7 +23,7 @@ from .storage import atomic_json
 FEEDBACK = "feedback.json"
 # What an iteration leaves behind, copied to iterations/<n>/ before the next one starts.
 ARCHIVED = ("paper.md", "paper.html", "plan.json", "hypotheses.json", "results.json", "build.json", "summary.json",
-            "verification.json", "figures.json", "BENCHMARKS.md")
+            "verification.json", "figures.json", "BENCHMARKS.md", "preregistration.json", "reproduction.json", "code_review.json")
 # Sections of a paper that say what is still open.
 OPEN_SECTIONS = re.compile(r"conclusion|future|limitation|threat|open problem|discussion", re.I)
 SUCCESS = ("pass",)
@@ -171,6 +171,24 @@ def outcomes(run_dir):
         unsuccessful.append("The model's paper draft failed validation, so the paper was assembled from the saved notes")
     if summary.get("notes") == 0:
         unsuccessful.append("Research saved no findings")
+    # The engine's own checks of the experiments: results the final measurements no longer support,
+    # benchmarks that did not reproduce in a clean copy, serious code problems, and loosened criteria.
+    for record in build.get("results") or []:
+        check = record.get("check") or {}
+        if record.get("verdict") == "supported" and check.get("met") is False:
+            unsuccessful.append(f"{record.get('hypothesis')} was recorded as supported, but the final measurements miss its registered criteria: "
+                                + "; ".join(check.get("problems") or [])[:400])
+    for row in (read_json(run / "reproduction.json", {}) or {}).get("benchmarks") or []:
+        if row.get("verdict") in ("failed", "not reproduced", "differs"):
+            unsuccessful.append(f"Benchmark {row.get('name')} {row.get('verdict')} when re-run in a clean copy of the code with another seed "
+                                f"(measured {row.get('original')}, re-run {row.get('reproduced')})")
+    for issue in ((read_json(run / "code_review.json", {}) or {}).get("issues") or [])[:6]:
+        if issue.get("severity") in ("critical", "major"):
+            unsuccessful.append(f"Code review ({issue['severity']}) of {issue.get('file')}: {str(issue.get('problem'))[:300]}")
+    for deviation in (read_json(run / "preregistration.json", {}) or {}).get("deviations") or []:
+        if deviation.get("direction") != "stricter":
+            unsuccessful.append(f"Benchmark {deviation.get('benchmark')}'s {deviation.get('field')} was changed from {deviation.get('registered')} to "
+                                f"{deviation.get('now')} after its first result, a deviation from the pre-registration")
     for issue in (verification.get("issues") or [])[:8]:
         unsuccessful.append(f"Fact-check: the claim \"{str(issue.get('claim'))[:240]}\" was {issue.get('verdict')}: {str(issue.get('problem'))[:240]}")
     failed = [f"{t.get('title', '')[:100]}: {str(t.get('report', ''))[:400]}" for t in build.get("tasks") or [] if t.get("outcome") == "failed"][-6:]

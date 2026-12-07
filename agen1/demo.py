@@ -38,6 +38,7 @@ class SortedSet:
         return i < len(self.items) and self.items[i] == value
 """
 BENCH = """import json
+import os
 import random
 import sys
 import time
@@ -45,7 +46,7 @@ import time
 sys.path.insert(0, ".")
 from system import SortedSet, linear_contains
 
-random.seed(0)
+random.seed(int(os.environ.get("AGEN1_SEED", 0)))
 items = [random.randrange(100000) for _ in range(5000)]
 queries = [random.randrange(100000) for _ in range(2000)]
 fast_set = SortedSet(items)
@@ -111,6 +112,8 @@ class DemoHTTP:
             if 'You are a fact-checker' in system:
                 claims = json.loads(messages[1]['content'].split('\nExperiment records: ')[0])['claims']
                 return reply(json.dumps({'checks': [{'claim': c['claim'], 'verdict': 'supported', 'problem': '', 'revision': ''} for c in claims]}))
+            if 'You review the code of a research experiment' in system:
+                return reply(json.dumps({'issues': []}))
             if "You review a research team's progress" in system:
                 return reply(json.dumps({'answered': ['Q1', 'Q2'], 'gaps': []}))
             if 'You plan literature research' in system:

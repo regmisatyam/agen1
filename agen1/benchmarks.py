@@ -14,6 +14,7 @@ import shutil
 import tempfile
 
 from .processes import NAME, command_env, run_command
+from .registry import Registry
 from .storage import atomic_json
 
 
@@ -204,13 +205,16 @@ class Benchmarks:
         self.run_dir, self.project, self.clean = Path(run_dir), Path(project), clean
         self.directory = self.run_dir / "benchmarks"
         self.lock = asyncio.Lock()
+        self.registry = Registry(self.run_dir)
 
     def manifest(self):
         return load_manifest(self.project)
 
-    async def run(self, trigger, names=None, use_snapshot=False, timeout_cap=None):
-        """Run the manifest (or the named subset); record and return every result."""
-        benchmarks = self.manifest()
+    async def run(self, trigger, names=None, use_snapshot=False, timeout_cap=None, cwd=None, extra_env=None, keep=True):
+        """Run the manifest (or the named subset); record and return every result. Benchmarks are
+        judged by their pre-registered criteria. cwd runs them in another copy of the project;
+        keep=False leaves the history and the registry alone."""
+        benchmarks = self.registry.judged(self.manifest(), record=keep)
         if names:
             unknown = set(names) - {b["name"] for b in benchmarks}
             if unknown:
@@ -221,11 +225,12 @@ class Benchmarks:
                     "message": f"No {MANIFEST} yet. Write one first, e.g. {json.dumps(EXAMPLE)}"}
         async with self.lock:
             with tempfile.TemporaryDirectory(prefix="agen1-bench-") as temp:
-                cwd = self.project
-                if use_snapshot:
-                    cwd = Path(temp) / "project"
-                    await asyncio.to_thread(snapshot, self.project, cwd)
-                env = command_env(cwd)
+                if cwd is None:
+                    cwd = self.project
+                    if use_snapshot:
+                        cwd = Path(temp) / "project"
+                        await asyncio.to_thread(snapshot, self.project, cwd)
+                env = command_env(cwd, extra_env)
                 results = []
                 for benchmark in benchmarks:
                     timeout = benchmark["timeout"] if timeout_cap is None else max(1, min(benchmark["timeout"], timeout_cap))
@@ -243,7 +248,9 @@ class Benchmarks:
                                           f"a JSON object containing {benchmark['metric']!r}, e.g. print(json.dumps({{{benchmark['metric']!r}: value}})), "
                                           f"or rename \"metric\" in {MANIFEST}.")
                     results.append(record)
-        self.record(results)
+        if keep:
+            self.registry.register_benchmarks(benchmarks, results)
+            self.record(results)
         return {"time": now(), "trigger": trigger, "snapshot": use_snapshot, "results": results}
 
     def record(self, results):

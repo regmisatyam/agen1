@@ -130,7 +130,7 @@ After research, a *scientist* proposes up to `--max-hypotheses` (default 3) test
 | `start_process` / `process_status` / `stop_process` | Long-running background jobs (training, servers), logged to `project/.agen1/logs/`. |
 | `write_file` / `append_file` / `edit_file` / `read_file` / `list_files` | Atomic file writes, writing long files in parts, exact-snippet edits, chunked reads. |
 | `run_benchmarks` | Run `benchmarks.json` now and see the metrics. |
-| `record_result` | Record a hypothesis verdict (`supported`, `refuted`, `inconclusive`) with measured metrics: n, means, confidence intervals, p-values. |
+| `record_result` | Record a hypothesis verdict (`supported`, `refuted`, `inconclusive`) with measured metrics: n, means, confidence intervals, p-values. The engine checks the numbers and the verdict (see [Integrity of the experiments](#integrity-of-the-experiments)). |
 | `add_figure` / `add_table` | Put a finished plot (PNG, JPG, SVG) or results table (CSV, TSV, Markdown) in the paper, with a caption. Saved in `figures.json`; the latest version of each file is used when the paper is written. |
 | `search_papers` / `search_arxiv` / `search_web` / `fetch_page` / `download_paper` / `read_source` | Look things up: papers and their full text, library docs, sources found during research. |
 | `recall` | Search long-term memory (when mem0 is on). |
@@ -169,6 +169,18 @@ Benchmarks run in three ways, and every run is appended to `benchmarks/history.j
 - **By you**, any time: `agen1 bench RUN_DIR` (snapshot; `--in-place` to run in `project/`; `--only NAME`; `--list`). Exit code 0 means every benchmark passed and 4 means at least one did not.
 
 Benchmark commands are code written by the AI. `agen1 bench` executes it with your permissions.
+
+### Integrity of the experiments
+
+An engineer that grades its own work can talk itself into a result. agen1 does not let it:
+
+- **Pre-registration.** When the scientist saves the hypotheses, each one is frozen in `preregistration.json` with its metric, goal, target, baseline, and analysis plan, before any experiment runs (a revised hypothesis in a `/refine` iteration is registered afresh). Each benchmark's metric, goal, and target are frozen at its first measured value. A later change is a **deviation**: it is recorded and reported in the paper, and the benchmark is still judged by the registered goal and target, or by the new target when it is stricter. Lowering the target after a disappointing number changes nothing.
+- **Measured numbers only.** Every metric passed to `record_result` must appear in program output: benchmark runs, files the code wrote (such as `results/*.csv`), or background-process logs. Files the engineer typed with `write_file`, `append_file`, or `edit_file` do not count, unless a program rewrote them since. Rounding (0.82 for 0.8234), percentages, and simple arithmetic on verified numbers (a gain, a ratio, a relative change) are recognized; setup values such as `n` or `seeds` may also come from the code. A metric nothing measured is refused, with instructions to save it from the analysis. Numbers in the summary that nothing measured are kept but marked `(unverified)`, and the writer is told not to report them.
+- **Verdict check.** `supported` is refused while a registered criterion is unmet: a benchmark tied to the hypothesis misses its registered target, the hypothesis misses its own registered target, or none of the reported p-values (any metric named like `p`, `p_value`, `wilcoxon_p`) survives Holm correction at the registered alpha. Every result is checked again against the final measurements, and the paper's results table shows each check.
+- **Code review.** When the lead ends the build, a code reviewer reads the experiment code (the benchmarks' scripts first) for data leakage, hard-coded or cached results, benchmarks that measure the wrong thing, unfair baselines, statistical mistakes, and bugs that change the numbers. It must quote the code it blames; an issue whose quote is not in the file is dropped. Critical or major problems send the lead back to fix them and record the affected results again (up to two reviews, never of unchanged code), and the code is reviewed once more at the end if it changed. Saved in `code_review.json`.
+- **Clean-copy reproduction.** After the final benchmark run, the committed code (`git archive` of the project's last commit) is copied to a fresh directory without `results/`, `figures/`, and logs, with the virtualenv, data, models, and checkpoints linked, and every benchmark runs again with `AGEN1_SEED=1` (engineers seed their random generators from `AGEN1_SEED`). A benchmark that only reads saved results fails there. Each is marked reproduced, not reproduced (the other side of its target), differs (more than 15% apart, without a target), failed, or unfinished, in `reproduction.json`. The build keeps time for this at the end: about twice what one benchmark run takes.
+
+The paper's appendix reports the pre-registration and its deviations, the reproduction, and the code review, and the writer must report deviations, failed checks, results that did not reproduce, and serious code problems. Each of them is also something `/refine` sets out to fix.
 
 ### Figures chosen for the data
 
@@ -249,7 +261,7 @@ Against hallucination and confabulation, agen1 also checks itself:
 3. **Gap review**: when the assignments are done and at least 3 minutes of research remain, a reviewer checks the findings against the key questions and sends researchers after the unanswered or weakly supported ones (up to two follow-up rounds).
 4. **Research restarts**: if a researcher fails or sources remain unread, research restarts while research time remains (up to `--max-restarts`), alternating `agents-simplified` (reasoning off, smaller context) and `direct` (the engine searches and asks the model about one source at a time; if the model is down it saves labelled verbatim excerpts).
 5. **Scientist** proposes hypotheses (falls back to yours, or to one generic hypothesis, if the model fails).
-6. **Lead and engineers** build and test as described above, with automatic benchmark runs and git checkpoints. If the lead cannot produce a plan, a default task is used: benchmarks first, then the next untested hypothesis.
+6. **Lead and engineers** build and test as described above, with automatic benchmark runs and git checkpoints. If the lead cannot produce a plan, a default task is used: benchmarks first, then the next untested hypothesis. The hypotheses are pre-registered first, a code reviewer checks the experiments before the build may end, and the benchmarks are reproduced in a clean copy at the end (see [Integrity of the experiments](#integrity-of-the-experiments)).
 7. **Writer** produces the paper from every note (or analyst digests of them) plus the hypotheses, benchmark measurements, recorded results, and figures and tables. Citations must be real source IDs, or an honest fallback paper is assembled from the saved files instead. A hypothesis without a recorded result is reported as untested. The paper states the research questions and answers each, and its conclusion says whether each success criterion was met. See [the paper](#the-paper).
 8. **Fact-checker** checks the draft's claims against their sources and the measurements, as described in [Refine and correct a run](#refine-and-correct-a-run).
 
@@ -279,6 +291,7 @@ Every agent role sees only what its job needs, sized from the model's real conte
 | Engineers (one per task) | build, run, measure, report | its task, its hypothesis, the latest task reports, its own conversation |
 | Compactor | summarize an agent's oldest turns | the turns being compacted and the earlier summary |
 | Writer | write the paper | the study plan, corrections, every note (or digests), hypotheses, measurements, results, figures and tables |
+| Code reviewer | find leakage, cached results, unfair baselines, and statistical mistakes in the experiment code | the hypotheses, recorded results, `benchmarks.json`, and the code, benchmark scripts first |
 | Fact-checker | check each cited or measured claim of the draft | a batch of claims, each with only its cited sources' notes and closest passages, or the experiment records |
 
 Engineers start each task with a fresh memory and hand back a report, so a multi-hour build is a chain of short, focused conversations rather than one that keeps growing. A failed task (looping, six failed steps in a row) is reported to the lead with its last error and actions, and the lead plans a smaller step with a different approach. Failures never end the build: it keeps fixing until build time runs out, pausing between attempts (15 s, doubling to 5 min) after more than `--max-restarts` failures in a row, so a model or server outage is not hammered.
@@ -304,6 +317,9 @@ Engineers start each task with a fresh memory and hand back a report, so a multi
 | `figures/`, `figures.json` | The paper's figures, and the figures and tables the engineers registered |
 | `plan.json` | The study plan: goal, deliverable, key questions, success criteria, planned figures, risks, assignments |
 | `verification.json` | The fact-check: claims checked, supported, corrected, removed, and each problem |
+| `preregistration.json` | Hypotheses and benchmark criteria as registered before their results, and every deviation |
+| `reproduction.json` | The clean-copy re-run of every benchmark: original and re-run values, and the verdict |
+| `code_review.json` | The code reviewer's issues, each with the code it quotes, its severity, and a fix |
 | `feedback.json` | Corrections for this run, from you (`/feedback`) and the fact-checker |
 | `iterations/<n>/`, `refinement.json` | Earlier iterations' papers and results; what the current refinement set out to fix |
 | `BENCHMARKS.md` | Live benchmark scoreboard |
