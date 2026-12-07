@@ -1,0 +1,218 @@
+"""Refinement and feedback.
+
+Refining (/refine, or agen1 run --refine) continues a run where its last paper fell short. The
+earlier iteration's paper and results are archived under iterations/<n>/, and research and
+building then concentrate on what did not succeed: hypotheses refuted, inconclusive, or
+untested; benchmarks that failed or missed their targets; claims the fact-checker removed; and
+the open problems the paper's own conclusion and limitations name.
+
+Feedback (/feedback, or agen1 feedback) records corrections, such as a claim that its sources do
+not support. Run feedback (feedback.json in the run directory) reaches every agent of that run
+from its next step, even while it runs; standing feedback (~/.agen1/feedback.json) reaches every run.
+"""
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+
+from .storage import atomic_json
+
+
+FEEDBACK = "feedback.json"
+# What an iteration leaves behind, copied to iterations/<n>/ before the next one starts.
+ARCHIVED = ("paper.md", "paper.html", "plan.json", "hypotheses.json", "results.json", "build.json", "summary.json",
+            "verification.json", "figures.json", "BENCHMARKS.md")
+# Sections of a paper that say what is still open.
+OPEN_SECTIONS = re.compile(r"conclusion|future|limitation|threat|open problem|discussion", re.I)
+SUCCESS = ("pass",)
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def standing_path():
+    return Path(os.getenv("AGEN1_FEEDBACK") or Path.home() / ".agen1" / "feedback.json").expanduser()
+
+
+def read_list(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [item for item in data if isinstance(item, dict) and isinstance(item.get("text"), str)] if isinstance(data, list) else []
+
+
+def read_json(path, default):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def add_feedback(text, run_dir=None, source="user", **extra):
+    """Save a correction for one run, or with run_dir None for every run. Returns all of them."""
+    text = " ".join(str(text).split())
+    if not text:
+        raise ValueError("Feedback needs text, e.g. /feedback reference [3] does not report 128K tokens")
+    path = Path(run_dir) / FEEDBACK if run_dir else standing_path()
+    items = read_list(path)
+    if not any(item["text"] == text[:2000] for item in items):
+        items.append({"time": now(), "text": text[:2000], "source": source, **extra})
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(path, items)
+    return items
+
+
+def clear_feedback(run_dir=None):
+    try:
+        (Path(run_dir) / FEEDBACK if run_dir else standing_path()).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def load_feedback(run_dir=None):
+    return {"run": read_list(Path(run_dir) / FEEDBACK) if run_dir else [], "standing": read_list(standing_path())}
+
+
+def mark_remembered(run_dir, texts):
+    """Note which run feedback is already in long-term memory, so it is stored once."""
+    path = Path(run_dir) / FEEDBACK
+    items = read_list(path)
+    for item in items:
+        if item["text"] in texts:
+            item["remembered"] = True
+    if items:
+        atomic_json(path, items)
+
+
+def feedback_prompt(feedback, limit=4000):
+    """Corrections as instructions every agent sees; "" when there are none. The newest are kept
+    when they do not all fit."""
+    lines = [f"- (always) {item['text']}" for item in feedback.get("standing", [])]
+    lines += [f"- ({'fact-check' if item.get('source') == 'verifier' else 'user'}) {item['text']}" for item in feedback.get("run", [])]
+    if not lines:
+        return ""
+    kept, room = [], limit - 400
+    for line in reversed(lines):
+        room -= len(line) + 1
+        if room < 0:
+            break
+        kept.append(line)
+    return ("Corrections to earlier work in this study, from the user and from fact-checking. Earlier drafts made these mistakes, "
+            "including claims their sources did not support (hallucination, confabulation). Respect every correction, never repeat "
+            "these mistakes, and check any similar claim against the source text before you use it:\n" + "\n".join(reversed(kept)))
+
+
+def open_sections(paper, limit=3000):
+    """The text of a paper's conclusion, limitations, discussion, and future-work sections."""
+    paper = re.sub(r"<!--.*?-->", "", paper, flags=re.S)
+    parts, keep = [], False
+    for line in paper.splitlines():
+        heading = re.match(r"^#{1,3}\s+(.*)", line)
+        if heading:
+            title = heading.group(1)
+            keep = bool(OPEN_SECTIONS.search(title)) and not re.search(r"reference|appendix", title, re.I)
+            if keep:
+                parts.append(f"[{title.strip()}]")
+            continue
+        if keep and line.strip() and not line.lstrip().startswith(("|", "![", "*Fig", "**Table")):
+            parts.append(line.strip())
+    text = "\n".join(parts)
+    return text[:limit] + (" ...[cut]" if len(text) > limit else "")
+
+
+def current_results(hypotheses, results):
+    """The latest result for each hypothesis's current design (its revision)."""
+    revision = {h.get("id"): h.get("revision", 1) for h in hypotheses}
+    latest = {}
+    for record in results if isinstance(results, list) else []:
+        if isinstance(record, dict) and record.get("hypothesis") in revision and record.get("revision", 1) == revision[record["hypothesis"]]:
+            latest[record["hypothesis"]] = record
+    return latest
+
+
+def iterations(run_dir):
+    """How many earlier iterations are archived."""
+    folder = Path(run_dir) / "iterations"
+    return sum(1 for d in folder.iterdir() if d.is_dir() and d.name.isdigit()) if folder.is_dir() else 0
+
+
+def outcomes(run_dir):
+    """What the latest iteration achieved and what it did not, from its saved files."""
+    run = Path(run_dir)
+    hypotheses = (read_json(run / "hypotheses.json", {}) or {}).get("hypotheses") or []
+    hypotheses = [h for h in hypotheses if isinstance(h, dict) and h.get("id") and h.get("statement")]
+    results = current_results(hypotheses, read_json(run / "results.json", []))
+    build = read_json(run / "build.json", {}) or {}
+    summary = read_json(run / "summary.json", {}) or {}
+    verification = read_json(run / "verification.json", {}) or {}
+    plan = read_json(run / "plan.json", {}) or {}
+    try:
+        paper = (run / "paper.md").read_text(encoding="utf-8")
+    except OSError:
+        paper = ""
+    unsuccessful, standing = [], []
+    for h in hypotheses:
+        record = results.get(h["id"])
+        if record is None:
+            unsuccessful.append(f"{h['id']} was never tested: {h['statement'][:300]}")
+        elif record.get("verdict") != "supported":
+            unsuccessful.append(f"{h['id']} was {record.get('verdict')}: {h['statement'][:300]} Outcome: {str(record.get('summary'))[:500]}")
+        else:
+            standing.append(f"{h['id']} supported: {h['statement'][:300]} ({str(record.get('summary'))[:300]})")
+    for b in build.get("benchmarks") or []:
+        if b.get("status") not in SUCCESS:
+            target = f" against target {b.get('target')}" if b.get("target") is not None else ""
+            unsuccessful.append(f"Benchmark {b.get('name')} ended {b.get('status')} (latest {b.get('latest')}, best {b.get('best')}{target})")
+    if summary and summary.get("model_synthesis") is False:
+        unsuccessful.append("The model's paper draft failed validation, so the paper was assembled from the saved notes")
+    if summary.get("notes") == 0:
+        unsuccessful.append("Research saved no findings")
+    for issue in (verification.get("issues") or [])[:8]:
+        unsuccessful.append(f"Fact-check: the claim \"{str(issue.get('claim'))[:240]}\" was {issue.get('verdict')}: {str(issue.get('problem'))[:240]}")
+    failed = [f"{t.get('title', '')[:100]}: {str(t.get('report', ''))[:400]}" for t in build.get("tasks") or [] if t.get("outcome") == "failed"][-6:]
+    return {"topic": summary.get("topic") or plan.get("topic") or "", "goal": plan.get("goal") or "",
+            "unsuccessful": unsuccessful, "standing": standing, "failed_tasks": failed, "open": open_sections(paper),
+            "results": [{"hypothesis": hid, "statement": r.get("statement"), "verdict": r.get("verdict"), "summary": str(r.get("summary"))[:600],
+                         "metrics": r.get("metrics")} for hid, r in results.items()],
+            "hypotheses": hypotheses, "has_paper": bool(paper)}
+
+
+def archive(run_dir):
+    """Copy the current iteration's paper, plan, and results to iterations/<n>/. Returns n, or 0
+    when there is no paper to archive yet."""
+    run = Path(run_dir)
+    if not (run / "paper.md").is_file():
+        return 0
+    number = iterations(run) + 1
+    target = run / "iterations" / str(number)
+    target.mkdir(parents=True, exist_ok=True)
+    for name in ARCHIVED:
+        if (run / name).is_file():
+            shutil.copy2(run / name, target / name)
+    if (run / "figures").is_dir():
+        shutil.copytree(run / "figures", target / "figures", dirs_exist_ok=True)
+    return number
+
+
+def refinement_prompt(refinement, limit=6000):
+    """What every agent of a refinement iteration needs to know about the earlier one."""
+    if not refinement:
+        return ""
+    lines = [f"This is iteration {refinement['iteration']} of the study, refining iteration {refinement['iteration'] - 1}. "
+             "Concentrate on what did not succeed there; keep what did."]
+    if refinement.get("focus"):
+        lines.append(f"The user asks this iteration to focus on: {refinement['focus']}")
+    if refinement.get("unsuccessful"):
+        lines.append("What did not succeed:\n" + "\n".join(f"- {item}" for item in refinement["unsuccessful"]))
+    if refinement.get("open"):
+        lines.append(f"What the earlier paper's conclusion, discussion, and limitations left open:\n{refinement['open']}")
+    if refinement.get("failed_tasks"):
+        lines.append("Engineering approaches that failed (do not repeat them unchanged):\n" + "\n".join(f"- {item}" for item in refinement["failed_tasks"]))
+    if refinement.get("standing"):
+        lines.append("Results that stand:\n" + "\n".join(f"- {item}" for item in refinement["standing"]))
+    text = "\n".join(lines)
+    return text[:limit] + (" ...[cut]" if len(text) > limit else "")

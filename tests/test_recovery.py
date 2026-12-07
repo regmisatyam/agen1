@@ -1283,7 +1283,36 @@ class PlannerTests(Fixture):
         self.config.workers = 1
         systems = []
         await self.build(Transport(lambda body: (systems.append(body['messages'][0]['content']), reply('{"assignments":["a"]}'))[1])).plan()
-        self.assertIn('plain string', systems[0])
+        for field in ('"goal"', '"questions"', '"success_criteria"', '"figures"', '"assignments"'):
+            self.assertIn(field, systems[0])
+
+    async def test_study_plan_reaches_plan_json_and_every_researcher(self):
+        self.config.workers, self.config.max_restarts = 2, 0
+        plan = {'goal': 'Decide whether YaRN extends Llama context to 128K without accuracy loss.', 'study_type': 'empirical',
+                'questions': [{'question': 'What accuracy does YaRN keep at 128K?', 'why': 'the goal'}, 'Which baselines matter?'],
+                'success_criteria': ['passkey accuracy above 0.9 at 128K'], 'figures': ['accuracy against context length with 95% CIs'],
+                'assignments': [{'questions': ['q1'], 'task': 'Find YaRN results.'}, {'questions': ['Q2', 'Q9'], 'task': 'Find baselines.'}]}
+        prompts = []
+        def model(body):
+            system = body['messages'][0]['content']
+            if 'plan literature' in system:
+                return reply(json.dumps(plan))
+            if 'rigorous literature' in system:
+                return reply('# Paper')
+            prompts.append(system)
+            return reply('{"tool":"finish","args":{"reason":"done"}}')
+        engine = self.build(Transport(model))
+        await engine.run()
+        saved = json.loads((self.directory / 'plan.json').read_text())
+        self.assertEqual(saved['goal'], plan['goal'])
+        self.assertEqual([q['id'] for q in saved['questions']], ['Q1', 'Q2'])
+        self.assertEqual(saved['assignments'], ['Find YaRN results.\nKey questions this answers: Q1 (What accuracy does YaRN keep at 128K?)',
+                                                'Find baselines.\nKey questions this answers: Q2 (Which baselines matter?); Q9'])
+        researcher = next(p for p in prompts if 'Your assignment: Find baselines.' in p)
+        for part in ('Main goal of the study: Decide whether YaRN', '- Q1: What accuracy does YaRN keep at 128K?', 'passkey accuracy above 0.9'):
+            self.assertIn(part, researcher)
+        # A later session that cannot plan keeps the saved study.
+        self.assertEqual(self.build(Transport(lambda body: reply('nonsense'))).study['goal'], plan['goal'])
 
     async def test_plain_strings_still_work(self):
         self.assertEqual(await self.plan('{"assignments":[" Study A ","Study B"]}', workers=2), ['Study A', 'Study B'])

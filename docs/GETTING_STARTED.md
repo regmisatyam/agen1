@@ -126,7 +126,18 @@ cat runs/first/paper.md          # the same paper in Markdown
 cat runs/first/results.json
 ```
 
-The paper follows an IEEE layout (Abstract, Introduction, Related Work, Methodology, Experimental Setup, Results, Discussion, Limitations, Conclusion, References, and a reproducibility appendix). Its figures are the engineers' plots plus charts agen1 draws from the benchmark history; its tables include the measured benchmark results and the hypothesis verdicts. Citations are numbered [1], [2], … with an IEEE-style reference list; each reference keeps its source ID in an HTML comment, so you can find it in `sources.json`. The paper reports only the measurements in `benchmarks/history.jsonl` and `results.json`. It is an AI-generated draft: check the citations, the code in `project/`, and whether the benchmarks really test the hypotheses.
+Before writing, agen1 plans the study (`plan.json`: goal, key questions, success criteria), and after writing it fact-checks every cited claim against its source (`verification.json`). The paper follows an IEEE layout (Abstract, Introduction, Related Work, Methodology, Experimental Setup, Results, Discussion, Limitations, Conclusion, References, and a reproducibility appendix). Its figures are the engineers' plots plus charts agen1 draws from the benchmark history; its tables include the measured benchmark results and the hypothesis verdicts. Citations are numbered [1], [2], … with an IEEE-style reference list; each reference keeps its source ID in an HTML comment, so you can find it in `sources.json`. The paper reports only the measurements in `benchmarks/history.jsonl` and `results.json`. It is an AI-generated draft: check the citations, the code in `project/`, and whether the benchmarks really test the hypotheses.
+
+### Improve it: /refine and /feedback
+
+If the paper got something wrong, tell the agents, then refine:
+
+```text
+› /feedback The claim that YaRN reaches 1M tokens is invented; its paper reports 128K.
+› /refine use 5 seeds and a smaller model
+```
+
+`/refine` shows what the last iteration did not achieve (refuted or untested hypotheses, missed benchmark targets, failed approaches, open problems from its conclusion) and starts a new iteration that researches and builds there; the earlier paper is kept in `iterations/1/`. Corrections from `/feedback` reach every agent at its next step, even in a run that is working in another terminal (`agen1 feedback runs/first "..."`). `/feedback always <text>` applies to every run. The fact-checker's findings are added to the same list, and `agen1 status` shows the claim check and the corrections.
 
 ## 7. Longer runs, resuming, and your own hypotheses
 

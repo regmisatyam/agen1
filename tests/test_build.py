@@ -453,6 +453,11 @@ class BuildPhaseTests(Fixture):
         self.assertIn('<img src="data:image/svg+xml;base64,', html)
         self.assertIn('<div class="references">', html)
         self.assertNotIn('<!--', html)
+        # The writer's cited claims were fact-checked against their sources, and the paper says so.
+        verification = json.loads((self.directory / 'verification.json').read_text())
+        self.assertGreater(verification['checked'], 0)
+        self.assertIn('- **Claim check:** an automated fact-checker compared', paper)
+        self.assertTrue((self.directory / 'project' / 'paperfigs.py').is_file(), 'every build gets the figure toolkit')
 
     async def test_unused_research_time_rolls_over_to_building(self):
         # 40% of 80s is 32s of research, leaving a 32s build share; research finishes in seconds,

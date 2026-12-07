@@ -152,7 +152,20 @@ class Store:
         # Stronger evidence for a known source is progress, just like a new source.
         return sid, is_new or new_rank > old_rank
 
-    def note(self, text, citations, agent):
+    def quoted_source(self, quote, citations):
+        """The cited source whose saved text contains the quote (ignoring case, spacing, and
+        punctuation), or None. Quotes under 20 characters prove nothing and are not accepted."""
+        plain = lambda text: re.sub(r"[^a-z0-9]+", " ", str(text).lower()).strip()
+        wanted = plain(quote)
+        if len(wanted) < 20:
+            return None
+        for sid in citations if isinstance(citations, list) else []:
+            source = self.state["sources"].get(sid)
+            if source and wanted in plain(source.get("text", "")):
+                return sid
+        return None
+
+    def note(self, text, citations, agent, quote=""):
         unknown = set(citations) - self.state["sources"].keys()
         if unknown:
             raise ValueError(f"Unknown citations: {sorted(unknown)}")
@@ -161,7 +174,8 @@ class Store:
         normalized = " ".join(text.lower().split())
         if any(" ".join(n["text"].lower().split()) == normalized for n in self.state["notes"]):
             return False
-        self.state["notes"].append({"text": self.journal.clean(text[:8000]), "citations": citations, "agent": agent})
+        self.state["notes"].append({"text": self.journal.clean(text[:8000]), "citations": citations, "agent": agent,
+                                    **({"quote": self.journal.clean(quote[:600])} if quote else {})})
         self.save()
         return True
 
