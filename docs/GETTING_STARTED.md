@@ -175,12 +175,13 @@ Memory lives in `~/.agen1/memory` (change it with `AGEN1_MEMORY_DIR`). To use an
 
 You do not need to tune anything for this, but it helps to know what the log and dashboard are telling you:
 
-- Each agent gets only the context its job needs: researchers their assignment and conversation, the lead engineer a compact project view, each engineer one task.
+- Each agent gets the context its job needs, sized from the window: researchers their assignment, conversation, and the shared evidence; the lead engineer the project view and findings; each engineer one task plus the project's current code. On a 200K-token window an agent works with up to about 160K tokens (80%) before compacting; the startup `context` event says how many characters that is.
+- Engineers write code in parts of at most 250 lines (the `context` event names the size), and every write shows them the file's outline and last lines, so each part continues the file as it really is. A write cut off at the output limit keeps its complete lines and continues with `append_file`.
 - When an agent's next request would pass 80% of the window (`--compact-at 0.8`), a compactor agent summarizes its oldest turns and the run logs a `compaction` event; the dashboard counts them on its `Context:` line.
 - When the notes outgrow the writer's window, analyst agents condense them in parallel into cited digests.
 - Requests keep the growing conversation first and the changing status last, so vLLM's prefix caching reuses the history and long contexts stay fast.
 
-Lower `--compact-at` (for example `0.5`) to keep prompts shorter and steps faster on slow hardware; raise it (up to `0.95`) to let agents keep more verbatim history.
+Lower `--compact-at` (for example `0.5`) to keep prompts shorter and steps faster on slow hardware, or cap each request with `--context-chars` (for example `120000`); raise `--compact-at` (up to `0.95`) to let agents keep more verbatim history.
 
 ## 10. Before long unattended runs
 
@@ -196,7 +197,7 @@ Lower `--compact-at` (for example `0.5`) to keep prompts shorter and steps faste
 | `doctor` cannot connect | Check `AGEN1_BASE_URL` (must end in `/v1`) and that the server is running and reachable from this machine. |
 | `Requested model ... is not listed` | Copy an ID from the `Available models` line into `AGEN1_MODEL`. |
 | `Model returned empty/non-text content` | Not a context-window problem. With `finish_reason=length`, a reasoning model used its whole output budget: add `--no-reasoning`, or raise `--max-output-tokens` and `--request-timeout`. With `finish_reason=stop` and reasoning on, the server's reasoning parser filed the answer as reasoning: turn reasoning off (`/reasoning off`, `--no-reasoning`) and agen1 uses that text as the answer. The `llm_retry` event in `events.jsonl` holds the text. |
-| `ActionFormatError: Your last reply was cut off at the output limit` | The model tried to write more than one reply holds, even after a retry with twice the room. Engineers are told to write in parts with `append_file`; if it keeps happening, raise `--max-output-tokens`. |
+| `ActionFormatError: Your last reply was cut off at the output limit` | The model tried to write more than one reply holds, even after a retry with twice the room. A cut-off `write_file`/`append_file` is saved up to its last complete line instead (a `recovery` event); other replies are told to write in parts with `append_file`. If it keeps happening, raise `--max-output-tokens`. |
 | `ActionFormatError: ... not valid JSON` / `no JSON` | The model's reply was not an action. Look at the `llm_response` event before the error in `events.jsonl` to see what it wrote. |
 | Build phase skipped | Fewer than 30 seconds were left after research. Give the run more time or a smaller `--research-time`. |
 | Benchmarks show `no_metric` | The benchmark did not print its metric. It must print a JSON object on its last line, e.g. `{"accuracy": 0.9}`. |

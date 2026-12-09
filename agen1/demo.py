@@ -128,9 +128,9 @@ class DemoHTTP:
             elif 'Write a rigorous' in system:
                 sid = re.search(r'"(S[0-9a-f]{10})"', messages[1]['content']).group(1)
                 content = f'# Offline demonstration paper\n\n## Abstract\nThis is synthetic demonstration data, not real research.\n\n## Method\nAn offline transport supplied a fictional source.\n\n## Findings\nThe demo exercised retrieval and note-taking [{sid}].\n\n## Limitations\nNo scientific conclusions may be drawn.\n\n## Conclusion\nThe workflow executed successfully.'
-                data, _, catalog_text = messages[1]['content'].split('Evidence: ', 1)[1].partition('\nFigures and tables: ')
-                evidence_text, _, experiments_text = data.partition('\nExperiments: ')
-                evidence = json.loads(evidence_text)
+                # One JSON value per labelled line, in whatever order the writer's request has them.
+                fields = dict(re.findall(r'^(Evidence|Experiments|Figures and tables): (.*)$', messages[1]['content'], re.M))
+                evidence, experiments_text, catalog_text = json.loads(fields['Evidence']), fields.get('Experiments'), fields.get('Figures and tables')
                 if experiments_text:
                     experiments = json.loads(experiments_text)
                     content += '\n\n## Results (synthetic demo)\n' + '\n'.join(

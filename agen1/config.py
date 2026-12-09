@@ -77,7 +77,9 @@ class Config:
     compact_at: float = .8
     # Output tokens per reply; 0 sizes it from the context window (see network.auto_output_tokens).
     max_output_tokens: int = 2048
-    context_chars: int = 40_000
+    # Characters of evidence, code, and history one agent request carries; 0 sizes it from the
+    # window (compact_at of it), so a large window is used rather than a fixed slice of it.
+    context_chars: int = 0
     supervisor_interval: float = 5
     stall_seconds: float = 180
     max_restarts: int = 5
@@ -134,8 +136,8 @@ class Config:
             raise ValueError("max_output_tokens must be at most half of context_limit")
         if self.max_restarts < 0:
             raise ValueError("max_restarts must not be negative")
-        if self.context_chars < 8000:
-            raise ValueError("context_chars must be at least 8000")
+        if self.context_chars and self.context_chars < 8000:
+            raise ValueError("context_chars must be 0 (sized from the context window) or at least 8000")
         if self.workers > 16:
             raise ValueError("At most 16 workers are supported")
         if urlsplit(self.base_url).scheme not in ("http", "https"):

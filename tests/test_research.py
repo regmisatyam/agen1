@@ -259,6 +259,71 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['progress'])
         self.assertEqual(self.store.state['sources'][sid]['evidence_type'], 'pdf_excerpt')
 
+    def serve(self, pages):
+        """Serve fixed responses by URL prefix; an Exception value is raised."""
+        seen = []
+        async def respond(url, **kwargs):
+            seen.append(url)
+            for prefix, value in pages.items():
+                if url.startswith(prefix):
+                    if isinstance(value, Exception):
+                        raise value
+                    return value
+            raise HTTPError(f'HTTP 404 from {url}', False)
+        async def json_reply(url, **kwargs):
+            return json.loads(await respond(url, **kwargs))
+        self.http.request, self.http.json = respond, json_reply
+        return seen
+
+    ARTICLE = '<article>' + '<p>Results: the evolved foragers reached 13 cells per gram in 25 runs.</p>' * 60 + '</article>'
+    WORK = {'id': 'https://openalex.org/W1', 'title': 'Evolution of foraging', 'publication_year': 2021,
+            'best_oa_location': {'is_oa': True, 'pdf_url': None}, 'locations': [],
+            'ids': {'pmcid': 'https://www.ncbi.nlm.nih.gov/pmc/articles/8123456'}}
+
+    async def test_blocked_publisher_page_is_read_from_an_open_access_copy(self):
+        """The inkling runs: 403s from direct.mit.edu, science.org, and biorxiv.org left only abstracts."""
+        seen = self.serve({'https://www.biorxiv.org/': HTTPError('HTTP 403 from www.biorxiv.org', False),
+                           'https://api.openalex.org/works/doi:10.1101/2021.03.01.433456': json.dumps(self.WORK).encode(),
+                           'https://www.ebi.ac.uk/europepmc/webservices/rest/PMC8123456/fullTextXML': self.ARTICLE.encode()})
+        result = await self.tools.fetch_page('https://www.biorxiv.org/content/10.1101/2021.03.01.433456v2.full')
+        self.assertIn('13 cells per gram', result['text'])
+        self.assertIn('open-access copy', result['message'])
+        source = self.store.state['sources'][result['source_id']]
+        self.assertEqual((source['title'], source['doi'], source['evidence_type']), ('Evolution of foraging', '10.1101/2021.03.01.433456', 'pdf_excerpt'))
+        self.assertIn('https://api.openalex.org/works/doi:10.1101/2021.03.01.433456', seen, 'the version suffix is not part of the DOI')
+
+    async def test_pages_that_are_not_text_are_not_saved_as_sources(self):
+        self.serve({'https://bot.invalid/': b'<html><body>Just a moment... Checking your browser before accessing.</body></html>',
+                    'https://binary.invalid/': bytes(range(256)) * 50})
+        with self.assertRaisesRegex(ValueError, 'bot check'):
+            await self.tools.fetch_page('https://bot.invalid/article')
+        with self.assertRaisesRegex(ValueError, 'binary data'):
+            await self.tools.fetch_page('https://binary.invalid/paper')
+        self.assertEqual(self.store.state['sources'], {})
+
+    async def test_source_without_a_pdf_link_is_read_from_its_open_access_copy(self):
+        sid, _ = self.store.source('Evolution of foraging', 'https://doi.org/10.1162/artl_a_00001', 'Abstract only.', 'semantic_scholar',
+                                   paper_id='x', doi='10.1162/artl_a_00001', evidence_type='abstract')
+        self.serve({'https://api.openalex.org/works/doi:10.1162/artl_a_00001': json.dumps(self.WORK).encode(),
+                    'https://www.ebi.ac.uk/europepmc/webservices/rest/PMC8123456/fullTextXML': self.ARTICLE.encode()})
+        result = await self.tools.download_paper(sid)
+        self.assertTrue(result['progress'])
+        self.assertEqual(self.store.state['sources'][sid]['evidence_type'], 'pdf_excerpt')
+        self.serve({'https://api.openalex.org/': json.dumps({**self.WORK, 'ids': {}}).encode()})
+        other, _ = self.store.source('Closed paper', 'https://doi.org/10.1234/closed', 'Abstract only.', 'semantic_scholar',
+                                     paper_id='y', doi='10.1234/closed', evidence_type='abstract')
+        with self.assertRaisesRegex(ValueError, 'no open-access PDF link, and OpenAlex lists no open-access copy'):
+            await self.tools.download_paper(other)
+
+    async def test_semantic_scholar_rate_limit_pauses_it(self):
+        works = json.dumps({'results': [{'title': 'A work', 'id': 'W2'}]}).encode()
+        seen = self.serve({'https://api.semanticscholar.org/': HTTPError('HTTP 429 from api.semanticscholar.org', True),
+                           'https://api.openalex.org/works?': works})
+        for _ in range(3):
+            await self.tools.search_papers('foraging evolution')
+        self.assertEqual(sum('semanticscholar' in url for url in seen), 1, 'asked once, then paused')
+        self.assertEqual(sum('openalex' in url for url in seen), 3)
+
     def test_config_and_json_action_validation(self):
         self.config.hours = float('nan')
         with self.assertRaises(ValueError):

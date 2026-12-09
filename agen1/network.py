@@ -72,18 +72,43 @@ OUTPUT_CAP = 16_384
 MIN_TOKENS_PER_SECOND = 25
 
 
+# Most lines of code one reply writes. A longer file is written in parts, so that no reply is cut
+# off at the output limit and each part is written against the file as it really is.
+PART_LINES = 250
+
+
+def reply_chars(output_tokens):
+    """Characters of code one reply holds: code runs about three characters per token, and the
+    JSON around it needs a margin."""
+    return int(output_tokens * 3 * .6) // 500 * 500 or 1000
+
+
+def code_part_lines(output_tokens):
+    """Lines per part when writing code: what one reply holds at about 45 characters a line,
+    and at most PART_LINES even when the output limit is large (32K or 64K tokens)."""
+    return max(40, min(PART_LINES, reply_chars(output_tokens) // 45 // 10 * 10))
+
+
 def auto_output_tokens(context_limit):
     """Output tokens per reply when the user sets none: room for a file of code in one
     reply on large windows, without crowding the prompt out of small ones."""
     return min(8192, max(1024, context_limit // 16))
 
 
-class Reply(str):
-    """Model text that also records how the reply ended. It behaves as a plain string."""
+# Appended to a paper draft that the output limit or the deadline cut off.
+CUT_DRAFT_NOTE = "\n\n> **This draft was cut off before the model finished.** Increase --max-output-tokens or --request-timeout and resume to regenerate it."
+# Qwen3's soft switch: a user turn ending with it gets no reasoning, even when the server ignores
+# chat_template_kwargs. Other models read it as two harmless words.
+NO_THINK = "/no_think"
 
-    def __new__(cls, text, finish_reason=None, output_tokens=0):
+
+class Reply(str):
+    """Model text that also records how the reply ended, and the reasoning the server returned
+    beside it, where a tool call missing from the answer may be found. It behaves as a plain string."""
+
+    def __new__(cls, text, finish_reason=None, output_tokens=0, reasoning=""):
         reply = super().__new__(cls, text)
-        reply.finish_reason, reply.output_tokens = finish_reason, output_tokens
+        reply.finish_reason, reply.output_tokens, reply.reasoning = finish_reason, output_tokens, reasoning or ""
         return reply
 
     @property
@@ -110,6 +135,9 @@ class LLM:
         # Once seen, ask the server to skip reasoning for the rest of the session.
         self.disable_thinking = config.no_reasoning
         self.template_kwargs_supported = True
+        # Set when the model reasons although the request switched thinking off: the server ignores
+        # chat_template_kwargs, so requests also carry the /no_think soft switch.
+        self.soft_switch = False
         self.misfiled_seen = False
         # Once the model answers a JSON request in prose, structured requests ask the server for
         # JSON output (response_format json_object), unless the server rejects it.
@@ -136,8 +164,8 @@ class LLM:
                                "for JSON output (response_format json_object)")
 
     def thinking_off(self):
-        """Whether requests ask the server to skip reasoning (and it accepts the request)."""
-        return self.disable_thinking and self.template_kwargs_supported
+        """Whether requests ask the server to skip reasoning, by a switch it accepts."""
+        return self.disable_thinking and (self.template_kwargs_supported or self.soft_switch)
 
     def request_seconds(self, output_tokens):
         """A long reply needs time to be generated: at least the configured timeout."""
@@ -162,6 +190,11 @@ class LLM:
             left = self.session_ceiling(final) - self.tokens - self.reserved - self.max_output
             chars = min(chars, left * 4)
         return max(0, int(chars))
+
+    def working_chars(self, share):
+        """Prompt characters for `share` of the whole window (0.8 of 200K tokens is 160K), never
+        more than one request can carry beside its reply."""
+        return min(self.prompt_chars(), int(self.context_limit * share * self.chars_per_token))
 
     def fit(self, agent, messages, output_tokens):
         """Last line of defense: cut the longest messages so the request fits the window."""
@@ -235,11 +268,13 @@ class LLM:
             shrunk = int((self.prompt_tokens(messages) + output_tokens) * .75)
             self.context_limit = max(1000, min(self.context_limit, shrunk))
 
-    async def chat(self, agent, messages, *, final=False, structured=False):
+    async def chat(self, agent, messages, *, final=False, structured=False, tools=None):
         """One model reply as a Reply string.
 
         structured: the caller needs the whole reply (a JSON action or plan), so a reply cut
-        off at the output limit is regenerated with more room instead of returned unusable."""
+        off at the output limit is regenerated with more room instead of returned unusable.
+        tools: the reply must be one of these tool calls; a call drafted in the reasoning of a
+        reply with no answer text is used rather than thrown away."""
         async with self.gate:
             messages = self.fit(agent, messages, self.output_budget(final))
             estimate = sum(len(m["content"]) for m in messages) // 4 + self.max_output
@@ -248,11 +283,11 @@ class LLM:
             self.reserved += estimate
             try:
                 self.journal.event(agent, "llm_request", f"Requesting {self.config.model}", messages=messages)
-                return await self.generate(agent, messages, final, structured)
+                return await self.generate(agent, messages, final, structured, tools)
             finally:
                 self.reserved -= estimate
 
-    async def generate(self, agent, messages, final, structured=False):
+    async def generate(self, agent, messages, final, structured=False, tools=None):
         base_output = output_tokens = self.output_budget(final)
         diagnosis = "no response"
         partial = ""
@@ -260,8 +295,10 @@ class LLM:
             # Retries raise the output budget, which must not push past the window.
             room = int(self.context_limit * WINDOW_USE) - self.prompt_tokens(messages)
             max_tokens = max(1, min(output_tokens, room))
-            body = {"model": self.config.model, "messages": messages, "temperature": .2,
-                    "max_tokens": max_tokens, "stream": self.streaming}
+            body = {"model": self.config.model, "messages": soft_switched(messages) if self.soft_switch and self.disable_thinking else messages,
+                    "temperature": .2, "max_tokens": max_tokens, "stream": self.streaming}
+            # Whether this request wanted no reasoning, by the template switch or the soft switch.
+            wanted_off = self.disable_thinking
             seconds = self.request_seconds(max_tokens)
             # Only pass a deadline when it is longer than the client's own.
             deadline = {"timeout": seconds} if seconds > self.config.request_timeout else {}
@@ -330,9 +367,9 @@ class LLM:
                 partial = max(partial, content, key=len)
                 self.journal.event(agent, "retry", f"Reply was cut off after {len(content)} characters", attempt=attempt + 1)
                 continue
-            if content:
-                return self.accept(agent, max(partial, content, key=len), finish_reason, final, max_tokens)
             reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+            if content:
+                return self.accept(agent, max(partial, content, key=len), finish_reason, final, max_tokens, reasoning)
             # With thinking off, anything filed as reasoning can only be the answer: some servers'
             # reasoning parsers file a whole reply there when thinking is off, or when the model
             # opens <think> and ends its turn without closing it. Asking again gets the same reply.
@@ -343,10 +380,25 @@ class LLM:
                     self.journal.event(agent, "recovery", "The server returned the model's answer as reasoning text, with no answer "
                                        "text; using it as the answer (the server's reasoning parser misfiles replies when thinking is off)")
                 return self.accept(agent, misfiled, finish_reason, final, max_tokens)
+            # The model reasoned until the output limit, but drafted its tool call on the way: run
+            # it, rather than pay for the same reasoning again (67K-114K characters a reply in the
+            # failed runs).
+            if tools and (found := reasoning_actions(reasoning, tools)):
+                self.journal.event(agent, "recovery", f"The reply had no answer text (finish_reason={finish_reason}), but its reasoning "
+                                   f"drafted a {found[0]['tool']} call; running it")
+                self.disable_thinking = True
+                return self.accept(agent, json.dumps(found[0], ensure_ascii=False), "stop", final, max_tokens, reasoning)
             diagnosis = f"finish_reason={finish_reason}, reasoning_chars={len(reasoning)}, max_tokens={output_tokens}"
-            # Only a reply that ran out of room gains anything from more output tokens.
-            grow = finish_reason == "length"
-            retry = "retrying" + ("" if self.thinking_off() else " without reasoning") + (" and with more output tokens" if grow else "")
+            # Reasoning that fills the output budget gains nothing from a larger budget: the next
+            # request switches thinking off, and if the model reasons anyway, adds the soft switch.
+            # Only when both were tried does a reply get more room.
+            if finish_reason == "length" and reasoning and wanted_off and not self.soft_switch:
+                self.soft_switch = True
+                retry = f"the model reasoned although thinking was switched off, so requests now also end with {NO_THINK}"
+                grow = False
+            else:
+                grow = finish_reason == "length" and (not reasoning or (wanted_off and self.soft_switch))
+                retry = "retrying" + ("" if self.thinking_off() else " without reasoning") + (" and with more output tokens" if grow else "")
             self.journal.event(agent, "llm_retry", f"Unusable model reply ({diagnosis}); {retry}", attempt=attempt + 1, reasoning=reasoning[:500])
             self.disable_thinking = True
             if grow:
@@ -355,12 +407,23 @@ class LLM:
             return self.accept(agent, partial, "interrupted", final, output_tokens)
         raise ValueError(f"Model returned empty/non-text content ({diagnosis})")
 
-    def accept(self, agent, content, finish_reason, final, output_tokens=0):
+    def accept(self, agent, content, finish_reason, final, output_tokens=0, reasoning=""):
         if final and finish_reason in ("length", "interrupted"):
-            content += "\n\n> **This draft was cut off before the model finished.** Increase --max-output-tokens or --request-timeout and resume to regenerate it."
+            content += CUT_DRAFT_NOTE
         self.journal.event(agent, "llm_response", "Received model response" + (" (cut off)" if finish_reason in ("length", "interrupted") else ""),
                            content=content, finish_reason=finish_reason, total_tokens=self.tokens)
-        return Reply(content, finish_reason, output_tokens)
+        return Reply(content, finish_reason, output_tokens, reasoning)
+
+
+def soft_switched(messages):
+    """The messages with the /no_think soft switch ending the last user turn."""
+    switched = [dict(m) for m in messages]
+    for message in reversed(switched):
+        if message["role"] == "user":
+            if not message["content"].rstrip().endswith(NO_THINK):
+                message["content"] = message["content"].rstrip() + "\n\n" + NO_THINK
+            break
+    return switched
 
 
 JSON_START = re.compile(r"[\[{]")
@@ -504,18 +567,78 @@ def diagnose(text):
     return f'Your JSON did not name a tool (keys: {", ".join(keys) or "none"}); put the tool name in "tool".'
 
 
+# A backslash JSON does not allow, as in code ("\d", "\s", "\("), which makes a whole reply invalid.
+BAD_ESCAPE = re.compile(r'\\(?!["\\/bfnrtu])')
+
+
+def repaired_json(text):
+    """The reply with the mistakes local models make most in JSON undone: invalid escapes in
+    code or regexes, and trailing commas."""
+    text = BAD_ESCAPE.sub(r"\\\\", strip_reasoning(text))
+    return re.sub(r",(\s*[}\]])", r"\1", text)
+
+
+def python_actions(text, tools=None):
+    """Actions written as Python literals ({'tool': 'shell', 'args': {...}}, True, None)."""
+    import ast
+    found = []
+    for match in re.finditer(r"\{", text):
+        depth = 0
+        for end in range(match.start(), len(text)):
+            depth += {"{": 1, "}": -1}.get(text[end], 0)
+            if depth == 0:
+                try:
+                    value = ast.literal_eval(text[match.start():end + 1])
+                except (ValueError, SyntaxError, MemoryError, RecursionError):
+                    break
+                if found := candidates(value, tools):
+                    return found
+                break
+    return found
+
+
 def parse_actions(text, tools=None):
     """Return every action in a reply: a single object, an array of them, or tool-call markup.
+    Invalid escapes, trailing commas, and Python-style literals are repaired before giving up.
 
     tools, when given, are the valid tool names, so {"shell": {...}} is understood too."""
+    accept = lambda v: bool(candidates(v, tools))
     try:
-        value = extract_json(text, lambda v: bool(candidates(v, tools)))
-        actions = candidates(value, tools)
+        actions = candidates(extract_json(text, accept), tools)
     except ValueError:
-        actions = xml_actions(strip_reasoning(text))
+        try:
+            actions = candidates(extract_json(repaired_json(text), accept), tools)
+        except ValueError:
+            actions = xml_actions(strip_reasoning(text)) or python_actions(strip_reasoning(text), tools)
         if not actions:
             raise ActionFormatError(f"{diagnose(text)} {ACTION_FORMAT}") from None
     return [normalize_action(item) for item in actions]
+
+
+def reasoning_actions(text, tools):
+    """The last tool call (one of `tools`) drafted in a reply's reasoning, as [action], or [].
+    The last one, because reasoning ends with the call the model settled on."""
+    if not isinstance(text, str) or not text.strip() or not tools:
+        return []
+    text = unwrap_reasoning(text)
+    for source in (text, BAD_ESCAPE.sub(r"\\\\", text)):
+        last, position = None, 0
+        while match := JSON_START.search(source, position):
+            try:
+                value, position = DECODER.raw_decode(source, match.start())
+            except json.JSONDecodeError:
+                position = match.start() + 1
+                continue
+            for item in candidates(value, tools):
+                try:
+                    action = normalize_action(item)
+                except ActionFormatError:
+                    continue
+                if action["tool"] in tools:
+                    last = action
+        if last:
+            return [last]
+    return []
 
 
 def parse_action(text):
