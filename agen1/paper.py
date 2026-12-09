@@ -25,6 +25,28 @@ def cited_ids(text):
     return [sid for group in CITATION.findall(text) for sid in re.split(r"\s*[,;]\s*", group)]
 
 
+# What a source ID looks like (S and ten hex digits); "[Section 2]" is not one.
+SOURCE_ID = re.compile(r"^S[0-9a-f]{10}$")
+
+
+def drop_unknown_citations(text, known):
+    """Remove citations of source IDs that were never retrieved, keeping the known ones of a
+    group. Returns (text, removed IDs). One invented ID no longer costs the whole draft."""
+    removed = []
+
+    def keep(match):
+        ids = re.split(r"\s*[,;]\s*", match[1])
+        unknown = [sid for sid in ids if sid not in known and SOURCE_ID.match(sid)]
+        if not unknown:
+            return match[0]
+        removed.extend(unknown)
+        kept = [sid for sid in ids if sid not in unknown]
+        return f"[{', '.join(kept)}]" if kept else ""
+    text = CITATION.sub(keep, text)
+    # A removed citation leaves a space before the full stop: "found [S...]." -> "found ."
+    return re.sub(r"[ \t]+([.,;:])", r"\1", text) if removed else text, removed
+
+
 def roman(number):
     out = ""
     for value, letters in ROMAN:

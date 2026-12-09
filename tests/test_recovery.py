@@ -47,6 +47,23 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(parse_actions('{"tool":"search_web","args":"{\\"query\\":\\"q\\"}"}')[0]['args'], {'query': 'q'})
         self.assertEqual(parse_actions('See [1] and {"note":1}. {"tool":"finish"}')[0]['tool'], 'finish')
 
+    def test_json_mistakes_local_models_make_are_repaired(self):
+        tools = {'write_file': None, 'shell': None, 'list_files': None, 'search_papers': None}
+        code = parse_actions(r'{"tool":"write_file","args":{"path":"a.py","content":"P = re.compile(r\"\d+\s\(\")\n"}}', tools)
+        self.assertEqual(code[0]['args']['content'], 'P = re.compile(r"\\d+\\s\\(")\n')
+        self.assertEqual(parse_actions('{"tool":"shell","args":{"command":"ls",},}', tools)[0]['args'], {'command': 'ls'})
+        python = parse_actions("Let me check the workspace. {'tool': 'list_files', 'args': {'path': '.', 'deep': True}}", tools)
+        self.assertEqual(python, [{'tool': 'list_files', 'args': {'path': '.', 'deep': True}}])
+        self.assertEqual(parse_actions('I will search [papers]: {"tool":"search_papers","args":{"query":"x"}}', tools)[0]['tool'], 'search_papers')
+
+    def test_last_tool_call_in_reasoning(self):
+        from agen1.network import reasoning_actions
+        tools = {'search_web': None, 'note': None}
+        text = '<think>Maybe {"tool":"search_web","args":{"query":"a"}}. No, save it: {"tool":"note","args":{"text":"t","citations":["S1"]}}</think>'
+        self.assertEqual(reasoning_actions(text, tools), [{'tool': 'note', 'args': {'text': 't', 'citations': ['S1']}}])
+        self.assertEqual(reasoning_actions('{"tool":"unknown","args":{}}', tools), [])
+        self.assertEqual(reasoning_actions('', tools), [])
+
     def test_invalid_replies_are_rejected_with_the_format(self):
         for text in ('no json here', '{"tool":1}', '[1,2]', '{"tool":"x","args":[1]}', '{"tool":"x","args":"not json"}', '{"tool":"search_web","args":{"query":'):
             with self.subTest(text=text), self.assertRaisesRegex(ValueError, 'search_web'):
@@ -110,12 +127,51 @@ class EmptyReplyTests(Fixture):
         self.assertEqual(await llm.chat('a', [{'role': 'user', 'content': 'q'}]), 'answer')
         self.assertNotIn('chat_template_kwargs', bodies[0])
         self.assertEqual(bodies[1]['chat_template_kwargs'], {'enable_thinking': False})
-        self.assertEqual(bodies[1]['max_tokens'], 200)
+        # Reasoning filled the budget; an answer without reasoning needs no more room than usual.
+        self.assertEqual(bodies[1]['max_tokens'], 100)
         self.assertEqual(llm.tokens, 200, 'tokens spent on the rejected reply must count')
         self.assertIn('reasoning_chars=400', self.events('llm_retry')[0]['summary'])
         await llm.chat('a', [{'role': 'user', 'content': 'q'}])
         self.assertEqual(bodies[2]['chat_template_kwargs'], {'enable_thinking': False})
         self.assertEqual(bodies[2]['max_tokens'], 100)
+
+    async def test_model_that_reasons_with_thinking_off_gets_the_soft_switch(self):
+        """The inkling-200k runs: thinking switched off, yet replies spent the whole budget on
+        reasoning (finish_reason=length, no content), and each retry doubled the budget."""
+        self.config.no_reasoning = True
+        replies = [reply(None, 'length', reasoning_content='thinking ' * 40), reply('answer'), reply('later')]
+        bodies = []
+        async def serve(url, **kw):
+            bodies.append(kw['body'])
+            return replies.pop(0)
+        http = Transport(None)
+        http.json = serve
+        llm = LLM(self.config, self.journal, http)
+        self.assertEqual(await llm.chat('a', [{'role': 'system', 'content': 's'}, {'role': 'user', 'content': 'q'}]), 'answer')
+        self.assertEqual([b['max_tokens'] for b in bodies], [100, 100], 'more room only feeds more reasoning')
+        self.assertFalse(bodies[0]['messages'][-1]['content'].endswith('/no_think'))
+        self.assertTrue(bodies[1]['messages'][-1]['content'].endswith('/no_think'))
+        self.assertTrue(llm.soft_switch)
+        await llm.chat('a', [{'role': 'user', 'content': 'q'}])
+        self.assertTrue(bodies[2]['messages'][-1]['content'].endswith('/no_think'), 'the switch stays on')
+
+    async def test_tool_call_drafted_in_exhausted_reasoning_is_run(self):
+        reasoning = ('I could search the web {"tool":"search_web","args":{"query":"x"}} but papers are better, so: '
+                     '{"tool":"search_papers","args":{"query":"YaRN RoPE"}} and then I will read ' + 'more ' * 50)
+        bodies = []
+        async def serve(url, **kw):
+            bodies.append(kw['body'])
+            return reply(None, 'length', reasoning_content=reasoning)
+        http = Transport(None)
+        http.json = serve
+        llm = LLM(self.config, self.journal, http)
+        answer = await llm.chat('a', [{'role': 'user', 'content': 'q'}], structured=True, tools={'search_papers': None, 'search_web': None})
+        self.assertEqual(json.loads(answer), {'tool': 'search_papers', 'args': {'query': 'YaRN RoPE'}})
+        self.assertEqual(len(bodies), 1, 'no second reasoning pass is paid for')
+        self.assertTrue(llm.disable_thinking)
+        # Without tools nothing is guessed from reasoning.
+        with self.assertRaisesRegex(ValueError, 'finish_reason=length'):
+            await LLM(self.config, self.journal, http).chat('a', [{'role': 'user', 'content': 'q'}])
 
     async def test_answer_filed_as_reasoning_is_used_when_thinking_is_off(self):
         """The Mac mini run: with thinking off, every researcher reply came back with ~57
@@ -304,7 +360,8 @@ class RestartTests(Fixture):
         restarted = seen[-1]
         self.assertEqual(restarted['chat_template_kwargs'], {'enable_thinking': False})
         self.assertIn('search_web', restarted['messages'][0]['content'])
-        self.assertLess(engine.context_chars, self.config.context_chars)
+        # The simplified restart carries half as much per request.
+        self.assertEqual(engine.context_scale, .5)
         self.assertEqual(engine.pause.await_args_list[0].args, (5,))
 
     async def test_model_failures_are_not_fed_back_as_a_diagnosis_task(self):
@@ -1106,6 +1163,7 @@ class CompactionTests(Fixture):
         return sid
 
     async def test_writer_sees_notes_far_beyond_context_chars(self):
+        self.config.context_chars = 40000
         sid = self.add_notes(300, 300)
         prompts = []
         engine = self.build(Transport(lambda body: (prompts.append(body['messages'][1]['content']), reply(f'# Paper [{sid}]'))[1]))
@@ -1432,3 +1490,65 @@ class ProsePlanTests(Fixture):
         llm.force_json('writer')
         await llm.chat('writer', [{'role': 'user', 'content': 'write'}], final=True)
         self.assertNotIn('response_format', bodies[0])
+
+
+class WriterTests(Fixture):
+    """The paper writer when one reply cannot hold the paper, as in iteration 1 of the inkling run:
+    the writer spent its whole output budget on reasoning, and the paper fell back to a note dump."""
+
+    def setUp(self):
+        super().setUp()
+        self.config.hours = 1
+        self.sid, _ = self.store.source('Page', 'https://page.invalid', PAGE, 'brave', evidence_type='page_text')
+        self.store.note('TOON uses fewer tokens than JSON.', [self.sid], 'agent')
+
+    async def test_paper_is_written_in_parts_when_one_reply_fails(self):
+        asked = []
+        def model(body):
+            last = body['messages'][-1]['content']
+            if 'Write a rigorous' not in body['messages'][0]['content']:
+                return reply('{"checks":[]}')
+            if 'written in parts' not in last:
+                return reply(None, 'length', reasoning_content='planning the paper ' * 30)
+            heading = re.search(r'^(#+ [^:\n]+)', last.split('starting with the first heading listed.', 1)[1].strip(), re.M).group(1)
+            asked.append(heading)
+            if len(asked) == 1:
+                self.assertNotIn('assistant', [m['role'] for m in body['messages']])
+            else:
+                self.assertEqual(body['messages'][-2]['role'], 'assistant', 'each part sees the parts before it')
+            return reply(f'{heading}\nText of this part [{self.sid}] [Sfab0000000].')
+        engine = self.build(Transport(model))
+        self.assertTrue(await engine.synthesize())
+        paper = (self.directory / 'paper.md').read_text()
+        self.assertEqual(asked[0], '# Title')
+        self.assertEqual(len(asked), 5, 'the title, abstract, and introduction, then two review sections a reply')
+        for heading in ('## II. Background', '## VIII. Conclusion'):
+            self.assertIn(heading, paper)
+        self.assertNotIn('Sfab0000000', paper, 'citations of sources never retrieved are removed')
+        self.assertIn('writing the paper a few sections per reply', ' '.join(e['summary'] for e in self.events('recovery')))
+
+    async def test_one_invented_citation_does_not_discard_the_draft(self):
+        engine = self.build(Transport(lambda body: reply(f'# Paper\nTOON saves tokens [{self.sid}; S0123456789]. See [Section 2].')))
+        self.assertTrue(await engine.synthesize())
+        paper = (self.directory / 'paper.md').read_text()
+        self.assertIn('TOON saves tokens [1].', paper)
+        self.assertIn('[Section 2]', paper)
+        self.assertNotIn('S0123456789', paper)
+
+    async def test_parts_already_written_survive_a_server_that_stops_answering(self):
+        calls = []
+        def model(body):
+            last = body['messages'][-1]['content']
+            if 'Write a rigorous' not in body['messages'][0]['content']:
+                return reply('{"checks":[]}')
+            if 'written in parts' not in last:
+                return reply(None, 'length', reasoning_content='planning ' * 30)
+            calls.append(1)
+            if len(calls) == 3:
+                raise HTTPError('Connection failed to model', False)
+            return reply(f'## Part {len(calls)}\nWritten text [{self.sid}].')
+        engine = self.build(Transport(model))
+        self.assertTrue(await engine.synthesize())
+        paper = (self.directory / 'paper.md').read_text()
+        self.assertIn('## Part 2', paper)
+        self.assertEqual(len(calls), 3, 'no part is asked for after the server failed')

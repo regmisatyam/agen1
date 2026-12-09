@@ -1,6 +1,7 @@
 """Research integrity: pre-registered criteria, measured numbers, verdict checks, clean-copy
 reproduction, and the code review."""
 import json
+import time
 from pathlib import Path
 import shutil
 import tempfile
@@ -264,6 +265,21 @@ class CodeReviewTests(Base):
         self.assertEqual(report['integrity']['code_review']['issues'], [])
         self.assertEqual(report['integrity']['preregistration']['hypotheses'][0]['id'], 'H1')
 
+
+    async def test_the_first_recorded_result_triggers_a_review_while_there_is_time(self):
+        phase = BuildPhase(self.engine, self.tools)
+        self.engine.phase_deadline = time.monotonic() + 3600
+        self.assertTrue(await phase.early_review())
+        self.assertIn('after the first recorded result', phase.lead_note)
+        self.assertIn('The test set is the first 200 training items.', phase.lead_note)
+        self.assertFalse(await phase.early_review(), 'once per build')
+        self.engine.phase_deadline = time.monotonic() + 600
+        fresh = BuildPhase(self.engine, self.tools)
+        self.assertFalse(await fresh.early_review(), 'not when too little time is left to act on it')
+
+    def test_reviewer_looks_for_simulation_accounting_bugs(self):
+        self.assertIn('energy deducted', integrity.AUDITOR)
+        self.assertIn('cannot vary', integrity.AUDITOR)
 
 
 class EngineerProsePlanTests(Base):

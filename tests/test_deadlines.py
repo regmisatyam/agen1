@@ -26,6 +26,9 @@ class ScenarioLLM:
     def prompt_chars(self, final=False):
         return 300_000
 
+    def working_chars(self, share):
+        return int(300_000 * share)
+
     def __init__(self, source_id, worker_delay=0, writer_delay=0):
         self.source_id = source_id
         self.worker_delay = worker_delay

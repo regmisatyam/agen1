@@ -35,6 +35,9 @@ def brief_result(result):
     return result
 
 
+# Characters of a source's text kept: a whole paper, so that agents with a large context window
+# can read its methods and results, not only its first pages.
+SOURCE_TEXT = 100_000
 NOTE_FLOOR = 160
 SHORTENED_MARK = " ...[shortened]"
 
@@ -135,7 +138,7 @@ class Store:
         sid = "S" + hashlib.sha256(identity.encode()).hexdigest()[:10]
         is_new = sid not in self.state["sources"]
         incoming = json.loads(self.journal.clean(json.dumps({
-            "id": sid, "title": title, "url": url, "text": text[:16000], "provider": provider, **metadata})))
+            "id": sid, "title": title, "url": url, "text": text[:SOURCE_TEXT], "provider": provider, **metadata})))
         old = self.state["sources"].get(sid)
         # When the source was first retrieved: web references cite it as their access date.
         incoming["retrieved"] = (old or {}).get("retrieved") or dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")

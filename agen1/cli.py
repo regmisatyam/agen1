@@ -18,7 +18,7 @@ from .materials import import_materials
 from .demo import DemoHTTP
 from .engine import Engine
 from .memory import INSTALL_HINT, Memory, memory_dir, open_backend
-from .network import DEFAULT_CONTEXT_LIMIT, HTTP, LLM, auto_output_tokens
+from .network import DEFAULT_CONTEXT_LIMIT, HTTP, LLM, auto_output_tokens, code_part_lines
 from .refine import add_feedback, clear_feedback, load_feedback, standing_path
 from .storage import Journal, Store
 from .tools import Tools
@@ -84,7 +84,9 @@ def add_run_options(run):
     run.add_argument('--max-output-tokens', type=int, default=int(os.getenv('AGEN1_MAX_OUTPUT_TOKENS') or 0),
                      help='Most tokens in one model reply. Default 0 sizes it from the context window (8192 for windows of 128k+); '
                           'a reply cut off at this limit is retried with more room')
-    run.add_argument('--context-chars', type=int, default=40000, help='Soft character budget for the evidence and history in each agent request')
+    run.add_argument('--context-chars', type=int, default=int(os.getenv('AGEN1_CONTEXT_CHARS') or 0),
+                     help='Characters of evidence, code, and history each agent request may carry (env: AGEN1_CONTEXT_CHARS); '
+                          '0, the default, sizes it from the context window: --compact-at of it')
     run.add_argument('--stall-seconds', type=float, default=180)
     run.add_argument('--max-restarts', type=int, default=5,
                      help='Recovery rounds for failed researchers. The build phase keeps fixing failed tasks until its time ends, '
@@ -223,8 +225,11 @@ async def resolve_context_limit(config, llm, journal):
     if config.max_output_tokens * 2 > limit:
         raise ValueError(f'max_output_tokens must be at most half of the {limit}-token context window')
     output = f'{config.max_output_tokens:,} tokens (set by you)' if config.max_output_tokens else f'{auto_output_tokens(limit):,} tokens (sized from the window)'
-    journal.event('coordinator', 'context', f'Context window: {limit:,} tokens ({source}); agents compact their context at {config.compact_at:.0%} of it; '
-                  f'replies up to {output}')
+    budget = (f'{config.context_chars:,} characters (set by you)' if config.context_chars
+              else f'about {llm.working_chars(config.compact_at):,} characters ({config.compact_at:.0%} of the window)')
+    journal.event('coordinator', 'context', f'Context window: {limit:,} tokens ({source}); each agent request carries up to {budget} of '
+                  f'evidence, code, and history, and agents compact their context at {config.compact_at:.0%} of it; replies up to {output}; '
+                  f'engineers write code in parts of at most {code_part_lines(llm.output_budget(False))} lines')
 
 
 @contextmanager

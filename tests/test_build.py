@@ -112,6 +112,17 @@ class Fixture(unittest.IsolatedAsyncioTestCase):
         return [e for e in events if kind is None or e['kind'] == kind]
 
 
+class StudyScopeTests(unittest.TestCase):
+    def test_a_survey_plan_is_corrected_when_the_run_builds(self):
+        from agen1.engine import fit_to_build
+        study, changed = fit_to_build({'goal': 'g', 'study_type': 'survey', 'scope': 'Running the simulator is out of scope; we compare published results.'})
+        self.assertEqual(study['study_type'], 'empirical')
+        self.assertIn('running the experiment code (simulations included) is in scope', study['scope'])
+        self.assertEqual(len(changed), 2)
+        kept = {'goal': 'g', 'study_type': 'simulation', 'scope': 'Agent-based foraging models. Out of scope: field data and wet-lab work.'}
+        self.assertEqual(fit_to_build(kept), (kept, []))
+
+
 class TimeSplitTests(unittest.TestCase):
     def test_research_time_forms(self):
         self.assertEqual(parse_share('40%', 3600), 1440)
@@ -545,6 +556,59 @@ class BuildPhaseTests(Fixture):
         # Qwen-style XML tool calls are understood.
         self.assertEqual((self.directory / 'project' / 'big.py').read_text(), content.rstrip('\n'))
         self.assertIn('was cut off', ' '.join(e['summary'] for e in self.events('error')))
+
+    async def test_audit_loop_is_cut_short(self):
+        """Iteration 2 of the inkling run: 297 tasks in 48 hours, most of them variants of
+        "Audit research brief against success criteria" that changed no code and ran nothing."""
+        from agen1.builder import STALE_END, STALE_REDIRECT
+        audits = [json.dumps({'tasks': [{'title': f'Audit research brief against success criteria{suffix}',
+                                         'instructions': 'grep the research_brief documents for each success criterion and write an audit report'}]})
+                  for suffix in ['', ' (v2)', ' again', ', round 4'] * 10]
+        write = {'tool': 'write_file', 'args': {'path': 'research_brief/audit.md', 'content': '# Audit\nAll criteria present.'}}
+        http = Scripted([write, {'tool': 'finish', 'args': {'reason': 'audited'}}] * 40, lead=audits)
+        engine = self.engine(http, seconds=3600)
+        engine.pause = AsyncMock()
+        summary = await asyncio.wait_for(engine.run(), timeout=60)
+        tasks = json.loads((self.directory / 'tasks.json').read_text())
+        self.assertEqual(len(tasks), STALE_END, 'documents are not progress')
+        self.assertIn('stopped making progress', summary['build']['builder'])
+        interventions = ' '.join(e['summary'] for e in self.events('intervention'))
+        self.assertIn('Dropped 1 repeated tasks: Audit research brief', interventions)
+        self.assertIn(f'{STALE_REDIRECT} tasks in a row without progress', interventions)
+        lead_prompts = [m[1]['content'] for m in http.prompts['lead']]
+        self.assertTrue(any('repeat earlier ones, so they were not run' in p for p in lead_prompts))
+        self.assertTrue(any('Reading, grepping, and auditing documents are not progress' in p for p in lead_prompts))
+
+    async def test_code_changes_and_results_count_as_progress(self):
+        from agen1.builder import BuildPhase
+        engine = self.engine(Scripted())
+        phase = BuildPhase(engine)
+        before = phase.progress_mark()
+        (phase.tools.project / 'notes.md').write_text('audit')
+        self.assertEqual(phase.progress_mark(), before)
+        (phase.tools.project / 'sim.py').write_text('x = 1\n')
+        after_code = phase.progress_mark()
+        self.assertNotEqual(after_code, before)
+        (phase.tools.project / 'results').mkdir()
+        (phase.tools.project / 'results' / 'trials.csv').write_text('seed,value\n0,1\n')
+        self.assertNotEqual(phase.progress_mark(), after_code)
+
+    async def test_an_outcome_that_never_varies_is_flagged(self):
+        """Iteration 2 of the inkling run: final_population_size spanned 52-73, so final_pop >= 50 held in
+        100% of runs, and fifteen audits missed that it could not vary."""
+        from agen1.builder import BuildPhase
+        from agen1.integrity import flat_outcomes
+        engine = self.engine(Scripted())
+        phase = BuildPhase(engine)
+        phase.tools.hypotheses[:] = [{'id': 'H1', 'statement': 'Faster food regrowth keeps populations above 50.', 'metric': 'final_pop_ge_50', 'goal': 'max'}]
+        results = phase.tools.project / 'results'
+        results.mkdir()
+        (results / 'sweep.csv').write_text('seed,r,final_pop,final_pop_ge_50,n_agents\n' + ''.join(f'{s},0.004,{52 + s},1,210\n' for s in range(20)))
+        self.assertEqual(flat_outcomes(phase.tools.project), [{'file': 'results/sweep.csv', 'column': 'final_pop_ge_50', 'value': '1', 'rows': 20}])
+        self.assertIn('final_pop_ge_50 is 1 in all 20 rows', phase.project_view())
+        recorded = await phase.tools.record_result('H1', 'inconclusive', 'Ran 20 seeds at r=0.004 against no regrowth.', {'final_pop_ge_50': 1})
+        self.assertIn('never varies', recorded['warning'])
+        self.assertEqual(phase.tools.results[-1]['flat_outcomes'][0]['column'], 'final_pop_ge_50')
 
     async def test_polling_a_growing_log_is_not_a_loop(self):
         poll = {'tool': 'process_status', 'args': {'name': 'job'}}

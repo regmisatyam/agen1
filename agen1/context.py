@@ -7,9 +7,11 @@ Each agent role gets only the context its function needs, sized from the real wi
   agent's earlier work), the turns since, and a status that is appended to the newest
   message of each request only. Servers with prefix caching (vLLM) then reuse everything
   before the status, so a long conversation costs little to continue.
-- When a request would pass --compact-at of the window, a compactor agent summarizes the
-  oldest turns into that prefix; the newest turns stay verbatim. If summarizing fails, the
-  oldest turns are dropped instead, and the agent's one-line action log still lists them.
+- When a request would pass --compact-at of the window (80% by default), a compactor agent
+  summarizes the oldest turns into that prefix; the newest turns stay verbatim. If summarizing
+  fails, the oldest turns are dropped instead, and the agent's one-line action log still lists
+  them. Each role's evidence, code, and tool results are sized from that same budget
+  (Engine.context_chars), so a large window is used rather than a fixed slice of it.
 - Evidence too large for one request (say, thousands of notes for the writer) is split into
   slices that analyst agents condense in parallel, each slice sized to an analyst's window."""
 import asyncio
@@ -78,7 +80,8 @@ class Context:
         return max(4000, self.engine.llm.prompt_chars(final))
 
     def over(self, messages):
-        return size(messages) > self.engine.config.compact_at * self.window()
+        """Past compact_at of the whole window (80%: 160K of 200K tokens), or of what one request can hold."""
+        return size(messages) > max(4000, self.engine.llm.working_chars(self.engine.config.compact_at))
 
     async def prepare(self, agent, conversation, system, status, purpose):
         """The messages for the next request, compacting the conversation first if needed."""
@@ -154,7 +157,7 @@ class Context:
         `budget` characters, otherwise analyst digests of them. Shortened notes are the last
         resort. `limit` bounds the rest of the evidence (sources and materials)."""
         e = self.engine
-        evidence = e.store.evidence(min(limit or e.config.context_chars, budget), max_notes=None, notes_limit=budget)
+        evidence = e.store.evidence(min(limit or e.context_chars, budget), max_notes=None, notes_limit=budget)
         if not (evidence.get("notes_shortened") or evidence.get("notes_omitted")):
             return evidence
         digests = await self.digest(budget, final)
@@ -214,4 +217,5 @@ class Context:
         llm = self.engine.llm
         return {"limit_tokens": llm.context_limit, "peak_prompt_tokens": llm.peak_prompt_tokens,
                 "chars_per_token": round(getattr(llm, "chars_per_token", 3.0), 2), "compact_at": self.engine.config.compact_at,
+                "request_chars": self.engine.context_chars,
                 "compactions": self.compactions, "turns_compacted": self.engine.compacted_turns}
