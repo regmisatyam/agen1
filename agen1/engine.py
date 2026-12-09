@@ -348,11 +348,16 @@ class Engine:
         return self.feedback
 
     def guidance(self, limit=8000):
-        """What every agent shares: the study's goal and key questions, what an earlier iteration
-        left open, and corrections from the user and the fact-checker."""
-        parts = [study_text(self.study), refine.refinement_prompt(self.refinement, limit // 2),
-                 refine.feedback_prompt(self.current_feedback(), limit // 3)]
-        text = "\n\n".join(part for part in parts if part)
+        """What every agent shares: corrections and instructions from the user and the fact-checker,
+        then the study's goal and key questions, then what an earlier iteration left open.
+        Corrections come first and may take up to half the limit, so a long study plan or a long
+        list of earlier failures can never cut them off; the plan and the earlier iteration share
+        the rest, and the earlier iteration is shortened first."""
+        feedback = refine.feedback_prompt(self.current_feedback(), limit // 2)
+        study = study_text(self.study)
+        room = limit - len(feedback) - len(study) - 16  # the separators and refinement_prompt's " ...[cut]"
+        refinement = refine.refinement_prompt(self.refinement, min(limit // 2, room)) if room > 200 else ""
+        text = "\n\n".join(part for part in (feedback, study, refinement) if part)
         return text[:limit]
 
     @property

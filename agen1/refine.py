@@ -88,22 +88,29 @@ def mark_remembered(run_dir, texts):
         atomic_json(path, items)
 
 
+FEEDBACK_HEADER = ("Corrections and instructions from the user and from fact-checking. Act on every instruction and respect every "
+                   "correction; where one conflicts with the study plan, it wins. Earlier drafts made mistakes, including claims their "
+                   "sources did not support (hallucination, confabulation): never repeat them, and check any similar claim against the "
+                   "source text before you use it:\n")
+
+
 def feedback_prompt(feedback, limit=4000):
-    """Corrections as instructions every agent sees; "" when there are none. The newest are kept
-    when they do not all fit."""
+    """Corrections and instructions every agent sees, within limit characters; "" when there are
+    none. The newest are kept when they do not all fit, and the newest is shortened rather than
+    dropped when it does not fit on its own."""
     lines = [f"- (always) {item['text']}" for item in feedback.get("standing", [])]
     lines += [f"- ({'fact-check' if item.get('source') == 'verifier' else 'user'}) {item['text']}" for item in feedback.get("run", [])]
     if not lines:
         return ""
-    kept, room = [], limit - 400
+    kept, room = [], limit - len(FEEDBACK_HEADER)
     for line in reversed(lines):
-        room -= len(line) + 1
-        if room < 0:
+        if len(line) + 1 > room:
+            if not kept:
+                kept.append(line[:max(0, room - 9)] + " ...[cut]")
             break
+        room -= len(line) + 1
         kept.append(line)
-    return ("Corrections to earlier work in this study, from the user and from fact-checking. Earlier drafts made these mistakes, "
-            "including claims their sources did not support (hallucination, confabulation). Respect every correction, never repeat "
-            "these mistakes, and check any similar claim against the source text before you use it:\n" + "\n".join(reversed(kept)))
+    return FEEDBACK_HEADER + "\n".join(reversed(kept))
 
 
 def open_sections(paper, limit=3000):

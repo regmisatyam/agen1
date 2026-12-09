@@ -148,6 +148,30 @@ class RefineTests(Base):
         for part in ('Main goal of the study: Decide whether X holds.', '- Q1: Does X hold at 128K?', 'S1 does not say 128K.'):
             self.assertIn(part, guidance)
 
+    async def test_feedback_survives_a_long_plan_and_a_long_refinement(self):
+        # Iteration 3 of a real run: the plan and the list of earlier failures filled the limit, and
+        # the user's instruction, placed last, was cut off for the planner, scientist, lead, and engineers.
+        engine = self.engine(lambda body: '{}')
+        engine.study = {'goal': 'Re-test H1 and H2. ' * 40, 'scope': 'Out of scope: running the simulator. ' * 20,
+                        'questions': [{'id': f'Q{i}', 'question': 'What does the literature establish? ' * 10} for i in range(1, 6)],
+                        'success_criteria': ['Each worker returns five full-text sources. ' * 5] * 5}
+        engine.refinement = {'iteration': 3, 'unsuccessful': [f'H{i} was never tested: ' + 'x' * 600 for i in range(1, 5)],
+                             'failed_tasks': ['Inspect brief state: ' + 'y' * 500] * 6, 'standing': ['H3 supported: ' + 'z' * 500]}
+        instruction = 'Fix the simulator before anything else: reuse dead agents\' slots so births never stop.'
+        refine.add_feedback(instruction, self.run_dir)
+        for limit in (4000, 6000, 8000):  # engineers, planner/scientist/lead, researchers/writer
+            guidance = engine.guidance(limit)
+            self.assertLessEqual(len(guidance), limit)
+            self.assertTrue(guidance.startswith('Corrections and instructions'))
+            self.assertIn(f'- (user) {instruction}', guidance)
+            self.assertIn('Main goal of the study: Re-test H1', guidance)
+
+    def test_one_long_correction_is_shortened_not_dropped(self):
+        prompt = refine.feedback_prompt({'run': [{'text': 'Fix the simulator. ' + 'detail ' * 1000}], 'standing': []}, 1000)
+        self.assertLessEqual(len(prompt), 1000)
+        self.assertIn('- (user) Fix the simulator.', prompt)
+        self.assertTrue(prompt.endswith(' ...[cut]'))
+
     async def test_gap_review_sends_researchers_after_unanswered_questions(self):
         assignments, reviews = [], []
 
