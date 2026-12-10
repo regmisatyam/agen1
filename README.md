@@ -1,6 +1,6 @@
 # Agen1 Research
 
-A local-first autonomous research lab for your terminal. Give it a question and a time budget, and it will:
+An autonomous research agent with mixture of expert for your terminal. Give it a question and a time budget, and it will:
 
 1. **Plan** the study: the main goal, the key questions, success criteria, and the figures the paper needs.
 2. **Research** the literature with parallel agents (arXiv, Semantic Scholar, OpenAlex, Brave, full-text PDFs), saving source-linked findings, then follow up on the questions still unanswered.
