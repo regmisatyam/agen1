@@ -4,7 +4,7 @@
 # Options (environment variables):
 #   AGEN1_EXTRAS=all|pdf|memory|none   optional features to include (default: all)
 #   AGEN1_VERSION=0.2.0                pin a version (default: latest)
-#   AGEN1_SOURCE=git                   install from the GitHub main branch instead of PyPI
+#   AGEN1_SOURCE=git                   install from the GitHub default branch instead of PyPI
 set -eu
 
 REPO="https://github.com/regmisatyam/agen1-research-agent"
