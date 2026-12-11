@@ -95,7 +95,7 @@ Settings persist in `~/.agen1/settings.json` (`AGEN1_SETTINGS` moves it), so `/u
 > **Caldwell University students:** connected to the *Cougar Net* network, you can use the university's AI server: set `AGEN1_BASE_URL=http://cstem.caldwell.edu/ai/v1` (or `/url http://cstem.caldwell.edu/ai/v1` in the session), then `/model` to pick a model.
 
 ```bash
-mkdir -p ~/.agen1 && curl -fsSL https://raw.githubusercontent.com/regmisatyam/agen1-research-agent/master/.env.example -o ~/.agen1/.env
+mkdir -p ~/.agen1 && curl -fsSL https://raw.githubusercontent.com/regmisatyam/agen1/master/.env.example -o ~/.agen1/.env
 # then edit ~/.agen1/.env: AGEN1_BASE_URL, AGEN1_MODEL, and any API keys
 agen1 doctor                    # checks keys, optional features, and that the model is served
 ```
