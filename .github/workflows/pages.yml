@@ -4,7 +4,7 @@ name: install-site
 # One-time setup: Settings > Pages > Source: GitHub Actions, then set "Custom domain".
 on:
   push:
-    branches: [main]
+    branches: [master]
     paths: [install.sh, .env.example, .github/workflows/pages.yml]
   workflow_dispatch:
 
