@@ -18,7 +18,7 @@ from agen1.interactive import Session
 from agen1.network import LLM
 from agen1.storage import Journal, Store
 from agen1.tools import Tools
-from agen1.verify import check
+from agen1.verify import check, status
 
 
 TOPIC = 'Long-context extension of open-weight LLMs'
@@ -251,6 +251,23 @@ class FactCheckTests(Base):
         self.assertIn('Quote checked against the source', asked[0])
         self.assertIn('Experiment records:', asked[0])
         self.assertEqual({i['action'] for i in report['issues']}, {'corrected', 'removed'})
+
+    async def test_claims_past_the_removal_cap_are_marked_not_kept_silently(self):
+        sid = self.source()
+        sentences = [f'YaRN invented claim number {i} that no source supports at all [{sid}].' for i in range(10)]
+        draft = '# Paper\n\n## II. Related Work\n' + ' '.join(sentences) + '\n'
+
+        def model(body):
+            claims = json.loads(body['messages'][1]['content'].split('\nExperiment records: ')[0])['claims']
+            return json.dumps({'checks': [{'claim': c['claim'], 'verdict': 'unsupported', 'problem': 'Not in the source.', 'revision': ''} for c in claims]})
+        fixed, report = await check(self.engine(model), draft)
+        self.assertEqual([report[k] for k in ('claims', 'checked', 'unchecked', 'removed', 'kept')], [10, 10, 0, 4, 6])
+        self.assertEqual(fixed.count('unsupported by its evidence, per the automated fact-check'), 6)
+        passed, line = status(report)
+        self.assertFalse(passed)
+        self.assertIn('6 unsupported claims remain, marked in the text', line)
+        self.assertEqual(status(None)[0], False)
+        self.assertTrue(status({'claims': 3, 'checked': 3, 'supported': 3, 'corrected': 0, 'removed': 0, 'kept': 0, 'unchecked': 0})[0])
 
     async def test_an_unusable_checker_leaves_the_draft_alone(self):
         sid = self.source()
