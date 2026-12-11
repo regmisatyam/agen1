@@ -54,7 +54,7 @@ esac
 config="$HOME/.agen1/.env"
 if [ ! -f "$config" ]; then
   mkdir -p "$HOME/.agen1"
-  if curl -fsSL https://agen1.satym.me/env.example -o "$config" 2>/dev/null; then
+  if curl -fsSL https://raw.githubusercontent.com/regmisatyam/agen1-research-agent/master/.env.example -o "$config" 2>/dev/null; then
     chmod 600 "$config"
     say "created $config: set AGEN1_BASE_URL, AGEN1_MODEL and any API keys there"
   else
