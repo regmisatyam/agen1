@@ -1,8 +1,5 @@
 name: release
 
-# Push a tag like v0.2.0 (matching agen1/__init__.py) to publish agen1 to PyPI.
-# One-time setup: on pypi.org add a "trusted publisher" for this repository,
-# workflow release.yml, environment pypi. No API token is needed.
 on:
   push:
     tags: ["v*"]
