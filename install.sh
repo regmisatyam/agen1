@@ -7,7 +7,7 @@
 #   AGEN1_SOURCE=git                   install from the GitHub default branch instead of PyPI
 set -eu
 
-REPO="https://github.com/regmisatyam/agen1-research-agent"
+REPO="https://github.com/regmisatyam/agen1"
 EXTRAS="${AGEN1_EXTRAS:-all}"
 
 say() { printf '\033[1magen1:\033[0m %s\n' "$*"; }
@@ -54,7 +54,7 @@ esac
 config="$HOME/.agen1/.env"
 if [ ! -f "$config" ]; then
   mkdir -p "$HOME/.agen1"
-  if curl -fsSL https://agen1.satym.me/env.example -o "$config" 2>/dev/null; then
+  if curl -fsSL https://raw.githubusercontent.com/regmisatyam/agen1/master/.env.example -o "$config" 2>/dev/null; then
     chmod 600 "$config"
     say "created $config: set AGEN1_BASE_URL, AGEN1_MODEL and any API keys there"
   else

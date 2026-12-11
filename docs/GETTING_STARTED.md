@@ -47,7 +47,7 @@ Create `~/.agen1/.env`, used from every directory (a `./.env` in the current dir
 
 ```bash
 mkdir -p ~/.agen1
-curl -fsSL https://agen1.satym.me/env.example -o ~/.agen1/.env
+curl -fsSL https://raw.githubusercontent.com/regmisatyam/agen1/master/.env.example -o ~/.agen1/.env
 ```
 
 Edit it:
