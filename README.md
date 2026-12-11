@@ -25,7 +25,7 @@ It runs against any OpenAI-compatible model server (vLLM, Ollama, LM Studio), ke
 One command, no clone needed (macOS and Linux; Windows via WSL2):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/regmisatyam/agen1-research-agent/main/install.sh | sh
+curl -fsSL https://agen1.satym.me/install | sh
 ```
 
 It installs [uv](https://docs.astral.sh/uv/) if you don't have it, which gives agen1 its own Python 3.11+ (downloaded if needed), and puts `agen1` on your `PATH`. Already use a Python tool manager? Any of these does the same:
@@ -93,7 +93,7 @@ Settings persist in `~/.agen1/settings.json` (`AGEN1_SETTINGS` moves it), so `/u
 ## Connect your model
 
 ```bash
-mkdir -p ~/.agen1 && curl -fsSL https://raw.githubusercontent.com/regmisatyam/agen1-research-agent/main/.env.example -o ~/.agen1/.env
+mkdir -p ~/.agen1 && curl -fsSL https://agen1.satym.me/env.example -o ~/.agen1/.env
 # then edit ~/.agen1/.env: AGEN1_BASE_URL, AGEN1_MODEL, and any API keys
 agen1 doctor                    # checks keys, optional features, and that the model is served
 ```

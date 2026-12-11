@@ -5,7 +5,7 @@ Run these commands on your own Linux machine (or WSL2), from the extracted `agen
 ## 1. Install the research application
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/regmisatyam/agen1-research-agent/main/install.sh | sh
+curl -fsSL https://agen1.satym.me/install | sh
 agen1 --help
 ```
 

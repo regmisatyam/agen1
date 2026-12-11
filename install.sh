@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install the agen1 command-line tool.
-#   curl -fsSL https://raw.githubusercontent.com/regmisatyam/agen1-research-agent/main/install.sh | sh
+#   curl -fsSL https://agen1.satym.me/install | sh
 # Options (environment variables):
 #   AGEN1_EXTRAS=all|pdf|memory|none   optional features to include (default: all)
 #   AGEN1_VERSION=0.2.0                pin a version (default: latest)
@@ -50,7 +50,19 @@ case ":$PATH:" in
      say "added $bin_dir to your PATH; open a new terminal (or run: export PATH=\"$bin_dir:\$PATH\")" ;;
 esac
 
+# A settings file to fill in, used from every directory. An existing one is never touched.
+config="$HOME/.agen1/.env"
+if [ ! -f "$config" ]; then
+  mkdir -p "$HOME/.agen1"
+  if curl -fsSL https://agen1.satym.me/env.example -o "$config" 2>/dev/null; then
+    chmod 600 "$config"
+    say "created $config: set AGEN1_BASE_URL, AGEN1_MODEL and any API keys there"
+  else
+    rm -f "$config"
+  fi
+fi
+
 say "done. Try:"
 echo "  agen1 --version"
-echo "  agen1 doctor          # check your model server and keys (put them in ~/.agen1/.env)"
+echo "  agen1 doctor          # check your model server and keys in ~/.agen1/.env"
 echo "  agen1                 # interactive session"

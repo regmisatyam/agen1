@@ -1,11 +1,11 @@
 name: install-site
 
-# Serves the installer from your domain:  curl -fsSL https://<domain>/install | sh
+# Serves the installer:  curl -fsSL https://agen1.satym.me/install | sh
 # One-time setup: Settings > Pages > Source: GitHub Actions, then set "Custom domain".
 on:
   push:
     branches: [main]
-    paths: [install.sh, .github/workflows/pages.yml]
+    paths: [install.sh, .env.example, .github/workflows/pages.yml]
   workflow_dispatch:
 
 permissions:
@@ -30,6 +30,8 @@ jobs:
           mkdir -p site
           cp install.sh site/install
           cp install.sh site/install.sh
+          cp .env.example site/env.example
+          echo agen1.satym.me > site/CNAME
           touch site/.nojekyll
           cat > site/index.html <<'HTML'
           <!DOCTYPE html>

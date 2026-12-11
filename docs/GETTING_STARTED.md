@@ -5,7 +5,7 @@ From nothing to a live run that researches, builds, and benchmarks: about ten mi
 ## 1. Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/regmisatyam/agen1-research-agent/main/install.sh | sh
+curl -fsSL https://agen1.satym.me/install | sh
 agen1 --version
 ```
 
@@ -45,7 +45,7 @@ Create `~/.agen1/.env`, used from every directory (a `./.env` in the current dir
 
 ```bash
 mkdir -p ~/.agen1
-curl -fsSL https://raw.githubusercontent.com/regmisatyam/agen1-research-agent/main/.env.example -o ~/.agen1/.env
+curl -fsSL https://agen1.satym.me/env.example -o ~/.agen1/.env
 ```
 
 Edit it:
