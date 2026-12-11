@@ -459,7 +459,8 @@ class BuildPhaseTests(Fixture):
         self.assertLess(paper.index('Fig. 1 shows'), paper.index('![Fig. 1.'), 'the figure goes where the writer put its marker')
         self.assertIn('**Table I.** *Benchmark results measured by the engine', paper)
         self.assertNotIn('[[F1]]', paper)
-        self.assertIn('## Appendix A. Reproducibility', paper)
+        self.assertIn('## Appendix A. Verification record', paper)
+        self.assertIn('**Automated draft, not peer reviewed.**', paper)
         self.assertIn('`python3 bench/speed.py`', paper)
         svg = (self.directory / 'figures' / 'benchmark-speedup.svg').read_text()
         self.assertIn('target 2', svg)
@@ -478,7 +479,7 @@ class BuildPhaseTests(Fixture):
         self.assertEqual(results[0]['check']['met'], True)
         reproduction = json.loads((self.directory / 'reproduction.json').read_text())
         self.assertEqual(reproduction['benchmarks'][0]['verdict'], 'reproduced')
-        for line in ('- **Pre-registration:** 1 hypothesis was registered', '- **Reproduction:** 1 of 1 benchmarks reproduced', '| registered criteria met |'):
+        for line in ('- **Pre-registration:** 1 hypothesis was registered', '- **Re-run check:** 1 of 1 benchmarks reproduced', '| registered criteria met |'):
             self.assertIn(line, paper)
 
     async def test_unused_research_time_rolls_over_to_building(self):

@@ -6,14 +6,14 @@ agen1 is an autonomous research lab that runs on your own model. Give it a quest
 - **Study plan first.** It works out the real goal, the key questions, the success criteria, and the figures the paper needs, then checks progress against that plan.
 - **Parallel literature research.** Researchers search arXiv, Semantic Scholar, OpenAlex, and the web, read full-text PDFs, and save findings tied to a source, with checked quotes.
 - **Experiments, not just reviews.** A scientist turns the findings into testable hypotheses. A lead and its engineers write the code, benchmarks, and experiments, run them on your machine, and record the results.
-- **A real paper.** `paper.md` and `paper.html` follow IEEE structure, with numbered references, figures and tables, and a reproducibility appendix.
+- **A real paper.** `paper.md` and `paper.html` follow IEEE structure, with numbered references, figures and tables, an opening notice that it is an automated draft, not peer reviewed, and a verification-record appendix.
 
 ## Research integrity built in
 - **Pre-registration.** Each hypothesis's metric and target are fixed before any result exists, and later changes are reported as deviations.
-- **Measured numbers only.** Every number in a recorded result must appear in the program's own output. A "supported" verdict is refused when the registered criterion isn't met.
-- **Clean-copy reproduction.** At the end, the benchmarks are re-run from the committed code with a different seed.
+- **Measured numbers only.** Every number in a recorded result must match a value a program produced (benchmark runs, process logs, `results/` files), and keeps where it was found. Numbers typed into shell commands, code, or files don't count. A "supported" verdict is refused when the registered criterion isn't met.
+- **Clean-copy re-run.** At the end, the benchmarks are re-run from the committed code with up to three seeds; all must agree. It's a re-run, not an independent replication.
 - **Automated code review.** A reviewer checks for leakage, hard-coded results, unfair baselines, statistical errors, and simulation bookkeeping bugs, and must quote the code it blames.
-- **Fact-checked draft.** Every cited sentence is compared with its source and corrected or removed if the source doesn't support it.
+- **Fact-checked draft.** Every cited sentence is compared with its source and corrected or removed if the source doesn't support it; anything left unsupported or unchecked is marked and reported.
 - **Outcomes that never vary** (e.g. a threshold every run passes) are flagged, and the paper must say that no conclusion follows from them.
 
 ## Figures chosen for the data

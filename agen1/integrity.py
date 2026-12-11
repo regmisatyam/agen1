@@ -2,13 +2,16 @@
 and whether a hypothesis met the criterion it was registered with.
 
 - Measured numbers. Every number an engineer records as a metric must appear in what the
-  experiments measured (benchmark runs, files the code wrote, background-process logs), or follow
-  from verified numbers by simple arithmetic. Files the engineer typed with write_file do not
-  count. Numbers in a result's summary that nothing measured are marked "(unverified)".
+  experiments measured (benchmark runs, background-process logs, data files under results/), to
+  the precision it is given with. Numbers the engineers typed (commands, code, files written with
+  the file tools) do not count. A metric named as a difference, ratio, or change may follow from the
+  other recorded metrics. Each metric keeps where it was found. Numbers in a result's summary that
+  nothing measured are marked "(unverified)".
 - Verdict check. "supported" is refused while a pre-registered criterion is unmet (registry.py),
   or when no reported p-value survives Holm correction.
-- Reproduction. At the end of the build, the committed code is benchmarked again in a clean copy,
-  without its saved results, with a different seed (AGEN1_SEED).
+- Re-run check. At the end of the build, the committed code is benchmarked again in a clean copy,
+  without its saved results, with up to three seeds (AGEN1_SEED); every seed must agree. It is a
+  re-run on the same machine, not an independent replication, and the paper says so.
 - Code review. An auditor reads the experiment code for leakage, hard-coded or cached results,
   unfair baselines, and statistical mistakes. It must quote the code it blames, and an issue whose
   quote is not in the file is dropped."""
@@ -71,19 +74,40 @@ def fmt(value):
 
 
 # --- Measured numbers -------------------------------------------------------------------------
+#
+# A recorded metric counts as measured only when it matches, to the precision it is given with, a
+# number the engine captured from a program: a benchmark run (its metrics and output), a background
+# process's log, or a data file under results/ that the engineers did not type. Numbers typed by
+# the engineers (in shell commands, code, or files written with the file tools) never count, so
+# `echo 0.95 > results/acc.txt` or a hard-coded print(0.95) cannot pass. Each verified metric keeps
+# where it was found, so the paper's numbers can be traced to their source.
+
+RESULTS = "results"
+# A metric given as a percentage of a measured fraction, or the reverse.
+PERCENT_KEY = re.compile(r"(?i)pct|percent|%")
+# Metrics that may be arithmetic on the others recorded with them: differences, ratios, changes.
+DERIVED_KEY = re.compile(r"(?i)diff|delta|gain|improv|reduc|increase|decrease|change|relative|ratio|speed_?up|slow_?down|lift|saving|"
+                         r"overhead|fold|times|(^|_)x$")
+
 
 class Numbers:
-    """A set of numbers that answers "was this value seen, allowing for rounding?"."""
+    """Numbers and where each was found; answers "was this value seen, allowing for rounding?"."""
 
-    def __init__(self, values=()):
-        self.values = sorted(set(values))
+    def __init__(self, values=(), origins=None):
+        pairs = sorted(set(zip(values, origins if origins is not None else ["measured"] * len(values))))
+        self.values = [v for v, _ in pairs]
+        self.origins = [o for _, o in pairs]
 
     def __len__(self):
         return len(self.values)
 
-    def seen(self, value, tolerance):
+    def find(self, value, tolerance):
+        """Where a value within tolerance was seen, or None."""
         i = bisect.bisect_left(self.values, value - tolerance)
-        return i < len(self.values) and self.values[i] <= value + tolerance
+        return self.origins[i] if i < len(self.values) and self.values[i] <= value + tolerance else None
+
+    def seen(self, value, tolerance):
+        return self.find(value, tolerance) is not None
 
     def near(self, value, tolerance, limit=3):
         """The measured values a rounded value stands for."""
@@ -105,6 +129,20 @@ def numbers_in(text, limit=NUMBER_LIMIT):
     return found
 
 
+def significant(value):
+    try:
+        return len(Decimal(repr(abs(float(value)))).normalize().as_tuple().digits)
+    except InvalidOperation:
+        return 0
+
+
+def typed_decimals(text, limit=200_000, digits=1):
+    """Non-integer numbers written out in text the engineers typed: a measured value equal to one
+    of them may have been typed rather than measured. digits: the fewest significant digits that
+    count, so code's round parameters (0.8, 0.05) do not hide a measurement that equals them."""
+    return {v for v in numbers_in(text, limit) if not float(v).is_integer() and significant(v) >= digits}
+
+
 def tolerance(value):
     """Half a unit in the last decimal place the value was given with: 0.82 matches 0.8234."""
     value = float(value)
@@ -117,16 +155,23 @@ def tolerance(value):
     return 0.5 * 10 ** exponent + 1e-12 * abs(value)
 
 
-def matches(value, seen):
+def matches(value, seen, percent=False):
+    """Where value was measured, or None. percent: it may be a percentage of a measured fraction
+    (82.3 for 0.8234) or the reverse."""
     tol = tolerance(value)
-    # 82 (%) for a measured 0.82, and 0.82 for a measured 82%.
-    return seen.seen(value, tol) or seen.seen(value / 100, tol / 100) or seen.seen(value * 100, tol * 100)
+    found = seen.find(value, tol)
+    if found is None and percent:
+        found = seen.find(value / 100, tol / 100)
+        if found is None:
+            found = seen.find(value * 100, tol * 100)
+    return found
 
 
-def derived(value, verified):
-    """value follows from two verified numbers: a ratio, a difference, a relative change, or 1 - x."""
+def derived(value, verified, percent=False):
+    """value follows from two of the verified metrics recorded with it: a ratio, a difference, a
+    relative change, or 1 - x."""
     tol = tolerance(value)
-    close = lambda x: abs(x - value) <= tol or abs(x * 100 - value) <= tol
+    close = lambda x: abs(x - value) <= tol or (percent and abs(x * 100 - value) <= tol)
     for i, a in enumerate(verified):
         if close(1 - a):
             return True
@@ -146,56 +191,92 @@ def text_of(path):
     return "" if b"\0" in data[:8192] else data.decode("utf-8", "ignore")
 
 
-def collect(project, run_dir, authored, setup_text=""):
-    """(measured, setup): numbers the experiments produced, and numbers from the code and plan.
-    A file counts as measured when it is not code and was not typed by an engineer's file tools,
-    or was rewritten by a program after they typed it."""
+def collect(project, run_dir, authored, setup_text="", commands=()):
+    """(measured, setup): numbers programs produced, with where each was found, and numbers that
+    describe the setup (code, the plan, typed files, commands). Measured numbers come from the
+    benchmark history, background-process logs, and files under results/ that are not code and were
+    not typed by an engineer's file tools (or were rewritten by a program since). A non-integer
+    measured value that also appears written out in a command or in code is dropped: it may have been
+    typed rather than measured."""
     project = Path(project)
-    measured, setup, total = [], numbers_in(setup_text), 0
+    values, origins, setup, total = [], [], numbers_in(setup_text), 0
+    typed = set()
+    for command in commands:
+        typed |= typed_decimals(command)
+        setup += numbers_in(command, 10_000)
+
+    def add(found, origin):
+        values.extend(found)
+        origins.extend([origin] * len(found))
+
     for record in history(run_dir):
-        measured += [v for v in (record.get("metrics") or {}).values() if number(v)]
-        measured += numbers_in(record.get("output_tail", ""))
+        name = f"benchmark {record.get('name', '?')}"
+        add([float(v) for v in (record.get("metrics") or {}).values() if number(v)], name)
+        add(numbers_in(record.get("output_tail", "")), name + " output")
     logs = project / ".agen1" / "logs"
-    files = [logs / name for name in sorted(os.listdir(logs))] if logs.is_dir() else []
+    measured_files = [(logs / name, f"log {name}") for name in sorted(os.listdir(logs))] if logs.is_dir() else []
     for directory, dirs, names in os.walk(project):
         dirs[:] = sorted(d for d in dirs if d not in HIDDEN)
-        files += [Path(directory) / name for name in sorted(names)]
-    for path in files:
-        if total > TOTAL_LIMIT or len(measured) > NUMBER_LIMIT:
+        for name in sorted(names):
+            path = Path(directory) / name
+            relative = str(path.relative_to(project))
+            try:
+                typed_file = authored.get(relative) == path.stat().st_mtime_ns
+            except OSError:
+                continue
+            is_code = path.suffix.lower() in CODE or path.name in AGEN1_FILES
+            if is_code or typed_file:
+                text = text_of(path)
+                total += len(text)
+                setup += numbers_in(text, 200_000)
+                if path.name not in AGEN1_FILES:
+                    typed |= typed_decimals(text, digits=2)
+            elif relative.split(os.sep, 1)[0] == RESULTS:
+                measured_files.append((path, relative))
+    for path, origin in measured_files:
+        if total > TOTAL_LIMIT or len(values) > NUMBER_LIMIT:
             break
-        relative = str(path.relative_to(project))
         text = text_of(path)
         total += len(text)
-        try:
-            typed = authored.get(relative) == path.stat().st_mtime_ns
-        except OSError:
-            continue
-        if path.suffix.lower() in CODE or path.name in AGEN1_FILES or typed:
-            setup += numbers_in(text, 200_000)
-        else:
-            measured += numbers_in(text)
-    return Numbers(measured), Numbers(setup + measured)
+        add(numbers_in(text), origin)
+    kept = [(v, o) for v, o in zip(values, origins) if v not in typed]
+    return Numbers([v for v, _ in kept], [o for _, o in kept]), Numbers(setup + [v for v, _ in kept])
 
 
 def check_numbers(metrics, summary, measured, setup):
-    """(metrics nothing measured, summary numbers nothing measured). Setup values (n, seeds, alpha,
-    sizes) may also come from the code or the plan; outcomes must have been measured."""
-    missing, verified = [], []
+    """(metrics nothing measured, summary numbers nothing measured, where each metric was found).
+    Setup values (n, seeds, alpha, sizes) may also come from the code or the plan; outcomes must have
+    been measured. A difference, ratio, or relative change may be computed from the other metrics
+    recorded with it when its name says so (gain, delta, speedup, ...)."""
+    missing, verified, provenance = [], [], {}
     for key, value in metrics.items():
         if not number(value):
             continue
-        if matches(value, measured) or (SETUP_KEY.match(key) and matches(value, setup)):
+        percent = bool(PERCENT_KEY.search(key))
+        origin = matches(value, measured, percent)
+        if origin is None and SETUP_KEY.match(key) and matches(value, setup, percent) is not None:
+            origin = "setup"
+        if origin is not None:
+            provenance[key] = origin
             # Arithmetic on a rounded value drifts: keep the precise measurements it stands for too.
             verified += [float(value)] + measured.near(value, tolerance(value))
         else:
             missing.append((key, value))
-    missing = [(k, v) for k, v in missing if not derived(v, verified)]
+    still = []
+    for key, value in missing:
+        if DERIVED_KEY.search(key) and derived(value, verified, bool(PERCENT_KEY.search(key))):
+            provenance[key] = "derived from the other metrics"
+        else:
+            still.append((key, value))
     unverified = []
-    for match in SUMMARY_NUMBER.finditer(summary or ""):
+    text = summary or ""
+    recorded = verified + [float(v) for v in metrics.values() if number(v)]
+    for match in SUMMARY_NUMBER.finditer(text):
         value = float(match.group(1))
-        if not (matches(value, setup) or derived(value, verified + [float(v) for v in metrics.values() if number(v)])):
+        percent = text[match.end(1):match.end(1) + 2].lstrip().startswith("%")
+        if not (matches(value, setup, percent) is not None or derived(value, recorded, percent)):
             unverified.append(match.group(1))
-    return [f"{k}={v}" for k, v in missing], list(dict.fromkeys(unverified))
+    return [f"{k}={v}" for k, v in still], list(dict.fromkeys(unverified)), provenance
 
 
 # Outcome-like column names: a column of these that never changes cannot test anything.
@@ -382,27 +463,51 @@ def compare(original, repro, tolerance=.15):
     return ("reproduced" if difference <= tolerance else "differs"), difference
 
 
-async def reproduce(benchmarks, git=None, env=None, timeout=600, seed=SEED):
-    """Benchmark a clean copy of the code with another seed and compare with the last measurements."""
+SEEDS = ("1", "2", "3")
+# How the verdicts of several seeds combine: the worst one stands.
+WORST = ("failed", "not reproduced", "differs", "unfinished", "not comparable", "reproduced")
+
+
+async def reproduce(benchmarks, git=None, env=None, timeout=600, seed=SEED, seeds=None):
+    """Benchmark a clean copy of the code with other seeds and compare each run with the last
+    measurements. A benchmark is reproduced only when every seed's run agrees. Later seeds run only
+    while the time left allows another run as long as the first."""
     if not benchmarks.manifest():
         return None
+    seeds = list(seeds or ([seed] + [s for s in SEEDS if s != seed]))
     originals = {}
     for record in history(benchmarks.run_dir):
         if record.get("trigger") != "reproduction":
             originals[record["name"]] = record if record.get("value") is not None or record["name"] not in originals else originals[record["name"]]
-    with tempfile.TemporaryDirectory(prefix="agen1-repro-") as temp:
-        copy = Path(temp) / "project"
-        method, linked = await clean_copy(benchmarks.project, copy, git, env)
-        run = await benchmarks.run("reproduction", cwd=copy, extra_env={"AGEN1_SEED": seed}, timeout_cap=max(1, timeout), keep=False)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    runs, method, linked, used = [], "", [], []
+    for index, current in enumerate(seeds):
+        left = deadline - loop.time()
+        if index and (left <= 0 or left < 1.2 * runs[0][1]):
+            break
+        started = loop.time()
+        with tempfile.TemporaryDirectory(prefix="agen1-repro-") as temp:
+            copy = Path(temp) / "project"
+            method, linked = await clean_copy(benchmarks.project, copy, git, env)
+            run = await benchmarks.run("reproduction", cwd=copy, extra_env={"AGEN1_SEED": current}, timeout_cap=max(1, left), keep=False)
+        runs.append((run, loop.time() - started))
+        used.append(current)
     rows = []
-    for result in run["results"]:
-        original = originals.get(result["name"])
-        verdict, difference = compare(original, result)
-        rows.append({"name": result["name"], "hypothesis": result.get("hypothesis"), "metric": result.get("metric"),
-                     "original": original.get("value") if original else None, "reproduced": result.get("value"),
-                     "status": result["status"], "verdict": verdict, "difference": difference, "seconds": result.get("seconds")}
-                    | ({"output_tail": result.get("output_tail", "")[-1200:]} if verdict in ("failed", "not reproduced", "differs") else {}))
-    return {"time": now(), "seed": seed, "copy": method, "removed": [f"{name}/" for name in OUTPUT_DIRS], "linked": linked,
+    for result in runs[0][0]["results"]:
+        name, original = result["name"], originals.get(result["name"])
+        per_seed = [next((r for r in run["results"] if r["name"] == name), None) for run, _ in runs]
+        verdicts = [compare(original, r) for r in per_seed if r is not None]
+        verdict = min((v for v, _ in verdicts), key=WORST.index)
+        differences = [d for _, d in verdicts if d is not None]
+        values = [r.get("value") for r in per_seed if r is not None]
+        worst = next((r for r, (v, _) in zip(per_seed, verdicts) if v == verdict), result)
+        rows.append({"name": name, "hypothesis": result.get("hypothesis"), "metric": result.get("metric"),
+                     "original": original.get("value") if original else None, "reproduced": result.get("value"), "values": values,
+                     "status": result["status"], "verdict": verdict, "difference": max(differences) if differences else None,
+                     "seconds": result.get("seconds")}
+                    | ({"output_tail": worst.get("output_tail", "")[-1200:]} if verdict in ("failed", "not reproduced", "differs") else {}))
+    return {"time": now(), "seed": used[0], "seeds": used, "copy": method, "removed": [f"{name}/" for name in OUTPUT_DIRS], "linked": linked,
             "benchmarks": rows, "reproduced": sum(r["verdict"] == "reproduced" for r in rows), "total": len(rows)}
 
 
@@ -410,10 +515,13 @@ def reproduction_text(report):
     if not report or not report.get("total"):
         return ""
     rows = report["benchmarks"]
-    problems = [f"{r['name']} {r['verdict']}" + (f" ({fmt(r['original'])} then {fmt(r['reproduced'])})" if r["verdict"] in ("not reproduced", "differs") else "")
+    seeds = report.get("seeds") or [report["seed"]]
+    problems = [f"{r['name']} {r['verdict']}" + (f" ({fmt(r['original'])} then {', '.join(fmt(v) for v in r.get('values') or [r['reproduced']])})"
+                                                 if r["verdict"] in ("not reproduced", "differs") else "")
                 for r in rows if r["verdict"] != "reproduced"]
     return (f"{report['reproduced']} of {report['total']} benchmarks reproduced when {report['copy']} was run again in a clean directory, "
-            f"without its saved results, with AGEN1_SEED={report['seed']}" + (f"; {', '.join(problems)}" if problems else ""))
+            f"without its saved results, with AGEN1_SEED={', '.join(seeds)}" + (f"; {', '.join(problems)}" if problems else "")
+            + ". This is a re-run of the same code on the same machine, not an independent replication")
 
 
 # --- Code review ------------------------------------------------------------------------------

@@ -187,7 +187,7 @@ def outcomes(run_dir):
                                 + "; ".join(check.get("problems") or [])[:400])
     for row in (read_json(run / "reproduction.json", {}) or {}).get("benchmarks") or []:
         if row.get("verdict") in ("failed", "not reproduced", "differs"):
-            unsuccessful.append(f"Benchmark {row.get('name')} {row.get('verdict')} when re-run in a clean copy of the code with another seed "
+            unsuccessful.append(f"Benchmark {row.get('name')} {row.get('verdict')} when re-run in a clean copy of the code with other seeds "
                                 f"(measured {row.get('original')}, re-run {row.get('reproduced')})")
     for issue in ((read_json(run / "code_review.json", {}) or {}).get("issues") or [])[:6]:
         if issue.get("severity") in ("critical", "major"):

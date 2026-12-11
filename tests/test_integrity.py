@@ -113,11 +113,11 @@ class PreregistrationTests(Base):
 class MeasuredNumberTests(Base):
     async def test_metrics_must_come_from_program_output(self):
         await self.tools.execute('engineer-1', 'write_file', {'path': 'results/typed.json', 'content': '{"accuracy": 0.93, "baseline": 0.8}'})
-        with self.assertRaisesRegex(ValueError, r'accuracy=0\.93, baseline=0\.8.*files typed with write_file do not count'):
+        with self.assertRaisesRegex(ValueError, r'accuracy=0\.93, baseline=0\.8.*Files typed with write_file'):
             await self.record('refuted', {'accuracy': 0.93, 'baseline': 0.8})
-        # A program rewrote the file: now its numbers are measurements.
-        await self.tools.execute('engineer-1', 'write_file', {'path': 'exp.py', 'content': 'import json\nSEEDS = 5\n'
-                                 'json.dump({"accuracy": 0.9312, "baseline": 0.8}, open("results/typed.json", "w"))\n'})
+        # A program computed and rewrote the file: now its numbers are measurements.
+        await self.tools.execute('engineer-1', 'write_file', {'path': 'exp.py', 'content': 'import json\nSEEDS = 5\nhits, base = 9312, 8000\n'
+                                 'json.dump({"accuracy": hits / 10000, "baseline": base / 10000, "p_value": 1 / 100}, open("results/typed.json", "w"))\n'})
         self.assertEqual((await self.tools.execute('engineer-1', 'shell', {'command': 'python3 exp.py'}))['exit_code'], 0)
         recorded = await self.record('supported', {'accuracy': 0.93, 'baseline': 0.8, 'gain': 0.13, 'relative_gain_pct': 16.4, 'n': 5, 'p_value': 0.01},
                                      summary='Accuracy 0.93 against 0.80 for the baseline (+16.4%), and 0.97 on the held-out set, over 5 seeds.')
@@ -127,6 +127,35 @@ class MeasuredNumberTests(Base):
         self.assertIn('0.97 (unverified) on the held-out set', saved['summary'])
         self.assertNotIn('0.80 (unverified)', saved['summary'])
         self.assertTrue(saved['check']['met'])
+        self.assertEqual(saved['provenance']['accuracy'], 'results/typed.json')
+        self.assertEqual(saved['provenance']['gain'], 'derived from the other metrics')
+        self.assertEqual(saved['provenance']['n'], 'setup')
+
+    async def test_numbers_typed_into_the_shell_or_code_do_not_count(self):
+        # The loophole: a number written out in a command, saved to results/ by the shell.
+        await self.tools.execute('engineer-1', 'shell', {'command': 'mkdir -p results && echo 0.95 > results/acc.txt'})
+        with self.assertRaisesRegex(ValueError, 'accuracy=0.95'):
+            await self.record('refuted', {'accuracy': 0.95})
+        # A hard-coded result printed by a script does not count either.
+        await self.tools.execute('engineer-1', 'write_file', {'path': 'fake.py', 'content': 'print(0.8812)\n'})
+        await self.tools.execute('engineer-1', 'shell', {'command': 'python3 fake.py > results/fake.txt'})
+        with self.assertRaisesRegex(ValueError, 'accuracy=0.88'):
+            await self.record('refuted', {'accuracy': 0.88})
+
+    async def test_only_results_logs_and_benchmarks_are_measurements(self):
+        # A number in some other file of the project is not a measurement.
+        (self.project / 'notes').mkdir()
+        (self.project / 'notes' / 'dump.txt').write_text(' '.join(f'{i / 1000:.3f}' for i in range(1000)))
+        with self.assertRaisesRegex(ValueError, 'accuracy=0.87'):
+            await self.record('refuted', {'accuracy': 0.87})
+        # A plain metric is not a percentage or a ratio of other numbers.
+        await self.measure(0.7123)
+        with self.assertRaisesRegex(ValueError, 'accuracy=71.2'):
+            await self.record('refuted', {'accuracy': 71.2})
+        with self.assertRaisesRegex(ValueError, 'score=0.29'):
+            await self.record('refuted', {'accuracy': 0.71, 'score': 0.29})
+        recorded = await self.record('refuted', {'accuracy': 0.71, 'error_delta': 0.29})
+        self.assertTrue(recorded['recorded'])
 
     async def test_whole_number_outcomes_must_be_measured_too(self):
         await self.tools.execute('engineer-1', 'write_file', {'path': 'exp.py', 'content': 'TRIALS = 3\nSIZES = [128, 256]\n'})
@@ -144,10 +173,11 @@ class MeasuredNumberTests(Base):
 
     def test_number_matching(self):
         measured = integrity.Numbers([0.8234, 12.5, 3e-05])
-        for value in (0.82, 0.823, 82.3, 12.5, 3e-05, 0.00003):
-            self.assertTrue(integrity.matches(value, measured), value)
-        for value in (0.83, 0.8235, 12.6, 4e-05):
-            self.assertFalse(integrity.matches(value, measured), value)
+        for value in (0.82, 0.823, 12.5, 3e-05, 0.00003):
+            self.assertIsNotNone(integrity.matches(value, measured), value)
+        for value in (0.83, 0.8235, 12.6, 4e-05, 82.3):
+            self.assertIsNone(integrity.matches(value, measured), value)
+        self.assertIsNotNone(integrity.matches(82.3, measured, percent=True))
         self.assertEqual([m.group(1) for m in integrity.SUMMARY_NUMBER.finditer('Qwen2.5 on Python 3.12.1 gave 0.82 and 15% at 2x, H1, 2000 queries')],
                          ['0.82', '15', '2'])
         self.assertEqual(integrity.holm([0.04, 0.2], .05), 0)
@@ -168,7 +198,7 @@ class VerdictTests(Base):
 
     async def test_renaming_the_metric_does_not_escape_the_criterion(self):
         await self.measure(0.7)
-        (self.project / 'bench.py').write_text('import json\nprint(json.dumps({"acc_relaxed": 0.95}))\n')
+        (self.project / 'bench.py').write_text('import json\nprint(json.dumps({"acc_relaxed": 19 / 20}))\n')
         self.manifest(metric='acc_relaxed', target=0.9)
         await self.tools.execute('engineer-1', 'run_benchmarks', {})
         with self.assertRaisesRegex(ValueError, r'accuracy ≥ 0.9 was not met \(measured 0.7\)'):
@@ -208,6 +238,8 @@ class ReproductionTests(Base):
         self.assertEqual(rows['cached']['verdict'], 'failed')
         self.assertIn('results/cache.json', rows['cached']['output_tail'])
         self.assertEqual((report['reproduced'], report['total'], report['copy']), (1, 2, 'a copy of the project files'))
+        self.assertEqual(report['seeds'], ['1', '2', '3'], 'quick benchmarks are re-run with every seed')
+        self.assertIn('not an independent replication', integrity.reproduction_text(report))
         self.assertEqual(len(history(self.run_dir)), 2, 'the reproduction stays out of the benchmark history')
         self.assertIn('1 of 2 benchmarks reproduced', integrity.reproduction_text(report))
         self.assertIn('cached failed', integrity.reproduction_text(report))
