@@ -61,3 +61,39 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
+
+  # Update the Homebrew tap (github.com/regmisatyam/homebrew-agen1) to the new release.
+  # Needs a HOMEBREW_TAP_TOKEN secret: a fine-grained token with Contents read/write on
+  # that repository only. Skipped when the secret is not set.
+  homebrew:
+    needs: publish
+    runs-on: ubuntu-latest
+    env:
+      TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - name: Check for the tap token
+        id: token
+        run: echo "present=$([ -n "$TAP_TOKEN" ] && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.present == 'yes'
+      - uses: actions/checkout@v4
+        if: steps.token.outputs.present == 'yes'
+        with:
+          repository: regmisatyam/homebrew-agen1
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - name: Write the formula for this release
+        if: steps.token.outputs.present == 'yes'
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p tap/Formula
+          # PyPI can take a minute to list a new upload.
+          for attempt in 1 2 3 4 5 6; do
+            python3 packaging/homebrew_formula.py "$version" > tap/Formula/agen1.rb && break
+            sleep 30
+          done
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/agen1.rb
+          git diff --cached --quiet || git commit -m "agen1 $version" && git push

@@ -31,6 +31,7 @@ curl -fsSL https://agen1.satym.me/install | sh
 It installs [uv](https://docs.astral.sh/uv/) if you don't have it, which gives agen1 its own Python 3.11+ (downloaded if needed), and puts `agen1` on your `PATH`. Already use a Python tool manager? Any of these does the same:
 
 ```bash
+brew install regmisatyam/agen1/agen1   # Homebrew (macOS, Linux); PDF reading, no long-term memory
 uv tool install 'agen1[all]'
 pipx install 'agen1[all]'
 pip install 'agen1[all]'       # into the current environment
