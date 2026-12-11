@@ -59,7 +59,7 @@ Run `agen1` with no command, like `claude`, and set up the run before you start 
 ```text
 $ agen1
 agen1 · autonomous research lab
-  model   llm1 at http://172.40.1.35/ai/v1  ✓
+  model   llm1 at http://cstem.caldwell.edu/ai/v1  ✓
   session 1h: research up to 24m, then build and benchmark, then write · reasoning off
   context nothing attached
 Type a research question to start. @path attaches a file. /help lists commands.
@@ -91,6 +91,8 @@ Typing a question starts the run in the same terminal; `Ctrl+C` stops it and wri
 Settings persist in `~/.agen1/settings.json` (`AGEN1_SETTINGS` moves it), so `/url`, `/model`, `/time` and the rest are remembered; saved settings override environment variables. Options on the command line apply to one session: `agen1 --hours 2 --no-reasoning` opens the session with them, and `agen1 "your question" --hours 2` also starts the run at once. Files and hypotheses belong to the next run only. The session shows a compact log without raw model traffic (`/verbose on` shows it); `events.jsonl` keeps everything.
 
 ## Connect your model
+
+> **Caldwell University students:** connected to the *Cougar Net* network, you can use the university's AI server: set `AGEN1_BASE_URL=http://cstem.caldwell.edu/ai/v1` (or `/url http://cstem.caldwell.edu/ai/v1` in the session), then `/model` to pick a model.
 
 ```bash
 mkdir -p ~/.agen1 && curl -fsSL https://agen1.satym.me/env.example -o ~/.agen1/.env

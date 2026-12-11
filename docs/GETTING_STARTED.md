@@ -39,6 +39,8 @@ ls runs/demo/project
 
 ## 3. Point it at your model
 
+> **Caldwell University students:** connected to the *Cougar Net* network, you can use the university's AI server: set `AGEN1_BASE_URL=http://cstem.caldwell.edu/ai/v1` (or `/url http://cstem.caldwell.edu/ai/v1` in the session), then `/model` to pick a model.
+
 Any OpenAI-compatible server works: vLLM, Ollama (`http://127.0.0.1:11434/v1`), or LM Studio (`http://127.0.0.1:1234/v1`). The model must follow JSON instructions; native tool calling is not needed.
 
 Create `~/.agen1/.env`, used from every directory (a `./.env` in the current directory is read first and wins):
