@@ -5,6 +5,7 @@
 #   AGEN1_EXTRAS=all|pdf|memory|none   optional features to include (default: all)
 #   AGEN1_VERSION=0.2.0                pin a version (default: latest)
 #   AGEN1_SOURCE=git                   install from the GitHub default branch instead of PyPI
+#                                      (also the fallback when PyPI does not have agen1)
 set -eu
 
 REPO="https://github.com/regmisatyam/agen1"
@@ -18,12 +19,14 @@ case "$(uname -s)" in
   *) die "unsupported OS $(uname -s); on Windows use WSL2, or: uv tool install 'agen1[all]'" ;;
 esac
 
+name="agen1"
+[ "$EXTRAS" != "none" ] && name="agen1[$EXTRAS]"
+# The source on GitHub's default branch, as an archive: needs no git on the computer.
+github_spec="$name @ $REPO/archive/refs/heads/master.tar.gz"
 if [ "${AGEN1_SOURCE:-pypi}" = "git" ]; then
-  base="agen1 @ git+$REPO"
-  [ "$EXTRAS" = "none" ] && spec="$base" || spec="agen1[$EXTRAS] @ git+$REPO"
+  spec="$github_spec"
 else
-  spec="agen1"
-  [ "$EXTRAS" != "none" ] && spec="agen1[$EXTRAS]"
+  spec="$name"
   [ -n "${AGEN1_VERSION:-}" ] && spec="$spec==$AGEN1_VERSION"
 fi
 
@@ -41,7 +44,12 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 say "installing $spec ..."
-uv tool install --force --python '>=3.11' "$spec"
+if ! uv tool install --force --python '>=3.11' "$spec"; then
+  # Not on PyPI (yet), or PyPI unreachable: install the latest source from GitHub instead.
+  [ "$spec" = "$github_spec" ] || [ -n "${AGEN1_VERSION:-}" ] && die "installation failed"
+  say "not available from PyPI; installing the latest source from GitHub instead ..."
+  uv tool install --force --python '>=3.11' "$github_spec" || die "installation failed"
+fi
 
 bin_dir="$(uv tool dir --bin 2>/dev/null || echo "$HOME/.local/bin")"
 case ":$PATH:" in
