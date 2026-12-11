@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,6 +8,8 @@ dynamic = ["version"]
 description = "Local-first autonomous research lab: literature research, hypotheses, code, live benchmarks, and a cited paper"
 readme = "README.md"
 requires-python = ">=3.11"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
 keywords = ["research", "agent", "llm", "autonomous", "cli", "vllm", "ollama"]
 classifiers = [
     "Environment :: Console",
