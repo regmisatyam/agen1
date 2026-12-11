@@ -22,7 +22,7 @@ EMBEDDERS = {
     "lmstudio": ("text-embedding-nomic-embed-text-v1.5", 768),
     "openai": ("text-embedding-3-small", 1536),
 }
-INSTALL_HINT = "pip install -e '.[memory]'"
+INSTALL_HINT = "uv tool install --force 'agen1[all]' (or pip install 'agen1[memory]')"
 
 
 def memory_dir(value=None):

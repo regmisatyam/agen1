@@ -1,18 +1,19 @@
 # Getting started
 
-From a fresh checkout to a live run that researches, builds, and benchmarks: about ten minutes, plus the run itself. Commands assume macOS or Linux (use WSL2 on Windows) and Python 3.11 or newer.
+From nothing to a live run that researches, builds, and benchmarks: about ten minutes, plus the run itself. Commands assume macOS or Linux (use WSL2 on Windows) and Python 3.11 or newer.
 
 ## 1. Install
 
 ```bash
-cd agen1-research
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e '.[all]'
-agen1 --help
+curl -fsSL https://raw.githubusercontent.com/regmisatyam/agen1-research-agent/main/install.sh | sh
+agen1 --version
 ```
 
-`.[all]` adds PDF reading (`pypdf`) and long-term memory (`mem0ai` + `fastembed`). Install only what you need with `.[pdf]` or `.[memory]`, or nothing extra with `pip install -e .`. Without the virtualenv activated, use `.venv/bin/agen1`, or `python -m agen1` from the repository.
+The script installs [uv](https://docs.astral.sh/uv/) if needed, gives agen1 its own Python 3.11+, and puts `agen1` on your `PATH` (open a new terminal if it says it changed `PATH`). If you prefer, `uv tool install 'agen1[all]'` or `pipx install 'agen1[all]'` does the same.
+
+`[all]` adds PDF reading (`pypdf`) and long-term memory (`mem0ai` + `fastembed`). For the core only, run the script with `AGEN1_EXTRAS=none`, or install `agen1` without extras. `agen1 update` upgrades it later.
+
+Working on agen1's own code? Clone the repository, then `python3 -m venv .venv && source .venv/bin/activate && pip install -e '.[all]'`.
 
 ## 2. Try the offline demo (no model, no keys)
 
@@ -40,11 +41,14 @@ ls runs/demo/project
 
 Any OpenAI-compatible server works: vLLM, Ollama (`http://127.0.0.1:11434/v1`), or LM Studio (`http://127.0.0.1:1234/v1`). The model must follow JSON instructions; native tool calling is not needed.
 
+Create `~/.agen1/.env`, used from every directory (a `./.env` in the current directory is read first and wins):
+
 ```bash
-cp .env.example .env
+mkdir -p ~/.agen1
+curl -fsSL https://raw.githubusercontent.com/regmisatyam/agen1-research-agent/main/.env.example -o ~/.agen1/.env
 ```
 
-Edit `.env`:
+Edit it:
 
 ```bash
 AGEN1_BASE_URL=http://127.0.0.1:8000/v1   # your server, ending in /v1
@@ -54,7 +58,7 @@ SEMANTIC_SCHOLAR_API_KEY=                 # optional, raises paper-search rate l
 BRAVE_SEARCH_API_KEY=                     # optional, enables web search
 ```
 
-`agen1` reads `./.env` on every command. Anything you `export` in your shell takes precedence. Then check:
+`agen1` reads `./.env` and then `~/.agen1/.env` on every command. Anything you `export` in your shell takes precedence. Then check:
 
 ```bash
 agen1 doctor
@@ -201,7 +205,7 @@ Lower `--compact-at` (for example `0.5`) to keep prompts shorter and steps faste
 | `ActionFormatError: ... not valid JSON` / `no JSON` | The model's reply was not an action. Look at the `llm_response` event before the error in `events.jsonl` to see what it wrote. |
 | Build phase skipped | Fewer than 30 seconds were left after research. Give the run more time or a smaller `--research-time`. |
 | Benchmarks show `no_metric` | The benchmark did not print its metric. It must print a JSON object on its last line, e.g. `{"accuracy": 0.9}`. |
-| Memory shows `off (mem0 not installed)` | `pip install -e '.[memory]'`. |
+| Memory shows `off (mem0 not installed)` | Reinstall with the extra: `uv tool install --force 'agen1[all]'` (or `pip install 'agen1[memory]'`). |
 | Memory errors about a lock | Another process (a run, or `agen1 memory`) is using the local store; only one can at a time. |
 | Paper is a fallback | See `summary.json` and the `error`/`recovery` events in `events.jsonl`. |
 | Many `compaction` events, slow steps | The window is small or `--compact-at` is high. Check `agen1 doctor` reports the right window; lower `--compact-at` for faster steps. |

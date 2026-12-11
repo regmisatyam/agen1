@@ -20,14 +20,29 @@ It runs against any OpenAI-compatible model server (vLLM, Ollama, LM Studio), ke
  │  unused time rolls over ─┘│  benchmarks re-run every --bench-interval              ││  paper  │
 ```
 
-## Quick start
+## Install
 
-Python **3.11+**. The core has no third-party dependencies.
+One command, no clone needed (macOS and Linux; Windows via WSL2):
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e '.[all]'        # PDF reading + mem0 memory; plain `pip install -e .` also works
+curl -fsSL https://raw.githubusercontent.com/regmisatyam/agen1-research-agent/main/install.sh | sh
+```
 
+It installs [uv](https://docs.astral.sh/uv/) if you don't have it, which gives agen1 its own Python 3.11+ (downloaded if needed), and puts `agen1` on your `PATH`. Already use a Python tool manager? Any of these does the same:
+
+```bash
+uv tool install 'agen1[all]'
+pipx install 'agen1[all]'
+pip install 'agen1[all]'       # into the current environment
+```
+
+`[all]` adds PDF reading and mem0 memory; plain `agen1` is the dependency-free core. Update with `agen1 update`, check with `agen1 --version`, remove with `uv tool uninstall agen1` (or `pipx uninstall agen1`).
+
+Developing agen1 itself? Clone the repository and `pip install -e '.[all]'` in a virtualenv.
+
+## Quick start
+
+```bash
 # Offline demo: synthetic research, then a real (tiny) build with a measured benchmark
 agen1 run "Can binary search speed up membership queries?" --demo --seconds 90 --run-dir runs/demo
 agen1 status runs/demo
@@ -78,11 +93,12 @@ Settings persist in `~/.agen1/settings.json` (`AGEN1_SETTINGS` moves it), so `/u
 ## Connect your model
 
 ```bash
-cp .env.example .env            # then edit: AGEN1_BASE_URL, AGEN1_MODEL, and any API keys
+mkdir -p ~/.agen1 && curl -fsSL https://raw.githubusercontent.com/regmisatyam/agen1-research-agent/main/.env.example -o ~/.agen1/.env
+# then edit ~/.agen1/.env: AGEN1_BASE_URL, AGEN1_MODEL, and any API keys
 agen1 doctor                    # checks keys, optional features, and that the model is served
 ```
 
-`agen1` loads `./.env` automatically; variables already exported in your shell win. For vLLM specifics see [docs/VLLM.md](docs/VLLM.md).
+`agen1` loads `./.env` (per project) and then `~/.agen1/.env` (everywhere) automatically; variables already exported in your shell win, then `./.env`. For vLLM specifics see [docs/VLLM.md](docs/VLLM.md).
 
 ## Run research that builds and tests something
 
@@ -205,7 +221,7 @@ The paper's appendix reports the pre-registration and its deviations, the reprod
 
 ## Long-term memory (mem0)
 
-With `pip install -e '.[memory]'` (mem0 plus the local, CPU-only fastembed embedder), every run:
+With the `memory` extra (included in `agen1[all]`) (mem0 plus the local, CPU-only fastembed embedder), every run:
 
 - **recalls** memories related to its topic, which the planner, scientist, and engineer see as unverified leads (researchers and the engineer can also call `recall`);
 - **stores** its model-read findings, hypotheses, experiment results, and a build lesson (what worked, what the benchmarks showed).

@@ -132,7 +132,7 @@ def ieee_reference(source):
     if year:
         parts.append(str(year))
     if doi:
-        parts.append(f"doi: {re.sub(r'^https?://(dx\.)?doi\.org/', '', doi)}")
+        parts.append("doi: " + re.sub(r"^https?://(dx\.)?doi\.org/", "", doi))
     reference = (f"{authors}, " if authors else "") + quoted_title(title) + (" " + ", ".join(parts) if parts else "")
     reference = reference.rstrip(",") + "."
     if not doi and url:

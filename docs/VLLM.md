@@ -5,11 +5,11 @@ Run these commands on your own Linux machine (or WSL2), from the extracted `agen
 ## 1. Install the research application
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e '.[pdf]'
-python -m agen1 --help
+curl -fsSL https://raw.githubusercontent.com/regmisatyam/agen1-research-agent/main/install.sh | sh
+agen1 --help
 ```
+
+(or `uv tool install 'agen1[all]'`, `pipx install 'agen1[all]'`; from a clone, `pip install -e '.[pdf]'` and `python -m agen1`.)
 
 Python 3.11+ is required. The `pdf` extra enables reading supplied PDFs and extracting downloaded paper text. TXT, Markdown, CSV, TSV, JSON, JSONL, HTML, and DOCX need no additional packages. Native Windows is not supported; use WSL2 for Bash, process signals, and file locking.
 
@@ -43,7 +43,7 @@ Alternatively, put them in `.env` (start from `cp .env.example .env`): agen1 loa
 Check connectivity and the served model name:
 
 ```bash
-python -m agen1 doctor --base-url "$AGEN1_BASE_URL" --model "$AGEN1_MODEL"
+agen1 doctor --base-url "$AGEN1_BASE_URL" --model "$AGEN1_MODEL"
 ```
 
 This lists the model IDs even if the requested name is wrong. Update `AGEN1_MODEL` to match and rerun. `doctor` checks the model-list endpoint and variable presence; it does not run a generation or validate the research API keys remotely.
@@ -51,7 +51,7 @@ This lists the model IDs even if the requested name is wrong. Update `AGEN1_MODE
 ## 3. First live research run
 
 ```bash
-python -m agen1 run "Why does ice float in liquid water?" \
+agen1 run "Why does ice float in liquid water?" \
   --base-url "$AGEN1_BASE_URL" --model "$AGEN1_MODEL" \
   --seconds 180 --workers 3 --llm-concurrency 1 \
   --request-timeout 120 --stall-seconds 600 \
@@ -59,12 +59,12 @@ python -m agen1 run "Why does ice float in liquid water?" \
   --run-dir runs/vllm-first --verbose
 ```
 
-This command uses your real model and research providers: it does **not** use `--demo`. By default a session researches for 40% of its time (`--research-time`) and then builds and benchmarks code for its hypotheses in `runs/vllm-first/project/`; add `--research-only` for a literature review alone, as in earlier versions. Follow a run from another terminal with `python -m agen1 watch runs/vllm-first`. Each agent's conversation, tool call, result, and errors are displayed in the terminal. One concurrent generation is a conservative starting point for GPU memory use; the three researchers still run concurrently and queue model requests. Increase `--llm-concurrency` to 2 if your server handles the load comfortably.
+This command uses your real model and research providers: it does **not** use `--demo`. By default a session researches for 40% of its time (`--research-time`) and then builds and benchmarks code for its hypotheses in `runs/vllm-first/project/`; add `--research-only` for a literature review alone, as in earlier versions. Follow a run from another terminal with `agen1 watch runs/vllm-first`. Each agent's conversation, tool call, result, and errors are displayed in the terminal. One concurrent generation is a conservative starting point for GPU memory use; the three researchers still run concurrently and queue model requests. Increase `--llm-concurrency` to 2 if your server handles the load comfortably.
 
 Inspect the result:
 
 ```bash
-python -m agen1 status runs/vllm-first
+agen1 status runs/vllm-first
 cat runs/vllm-first/paper.md
 cat runs/vllm-first/activity.md
 ```
@@ -78,7 +78,7 @@ Run the same question in separate directories so each test starts without earlie
 ```bash
 AGEN1_TEST_TAG=$(date -u +%Y%m%dT%H%M%SZ)
 for seconds in 60 180 600; do
-  python -m agen1 run "Why does ice float in liquid water?" \
+  agen1 run "Why does ice float in liquid water?" \
     --base-url "$AGEN1_BASE_URL" --model "$AGEN1_MODEL" \
     --seconds "$seconds" --workers 3 --llm-concurrency 1 \
     --request-timeout 120 --stall-seconds 600 \
@@ -96,7 +96,7 @@ Exit code `0` means source-linked notes were recorded, `2` means no usable findi
 Replace the example paths with existing local files. Repeat `--proposal` and `--material` for additional files, or omit them if no documents are needed.
 
 ```bash
-python -m agen1 run "Your research question" \
+agen1 run "Your research question" \
   --base-url "$AGEN1_BASE_URL" --model "$AGEN1_MODEL" \
   --proposal /path/to/proposal.md \
   --material /path/to/reference.pdf \
@@ -108,13 +108,13 @@ python -m agen1 run "Your research question" \
   --run-dir runs/my-research --verbose
 ```
 
-Agen1 reads the window vLLM serves (`max_model_len`) automatically, also through gateways such as LiteLLM; `python -m agen1 doctor` prints it. Pass `--context-limit` only to use less of it, or when the server does not report one. Agen1 keeps every request, prompt and output together, under that limit: agents compact their conversations when a request would pass `--compact-at` (default 0.8) of it, and requests put the growing history before the changing status so vLLM's automatic prefix caching can reuse it. `--context-chars` is a softer character budget for the evidence and history in each researcher request; increase it when researchers need more context per step, at the cost of slower steps. `--max-tokens` is separate: an optional total across the whole session, off by default.
+Agen1 reads the window vLLM serves (`max_model_len`) automatically, also through gateways such as LiteLLM; `agen1 doctor` prints it. Pass `--context-limit` only to use less of it, or when the server does not report one. Agen1 keeps every request, prompt and output together, under that limit: agents compact their conversations when a request would pass `--compact-at` (default 0.8) of it, and requests put the growing history before the changing status so vLLM's automatic prefix caching can reuse it. `--context-chars` is a softer character budget for the evidence and history in each researcher request; increase it when researchers need more context per step, at the cost of slower steps. `--max-tokens` is separate: an optional total across the whole session, off by default.
 
 `Ctrl+C` asks the runner to stop work and write a final draft. To add documents later, stop the run first:
 
 ```bash
-python -m agen1 add-material --run-dir runs/my-research --material /path/to/more-notes.txt
-python -m agen1 run --run-dir runs/my-research --hours 2 \
+agen1 add-material --run-dir runs/my-research --material /path/to/more-notes.txt
+agen1 run --run-dir runs/my-research --hours 2 \
   --base-url "$AGEN1_BASE_URL" --model "$AGEN1_MODEL" \
   --workers 3 --llm-concurrency 1 --request-timeout 120 --stall-seconds 600 \
   --context-chars 16000 --max-output-tokens 2048 --verbose

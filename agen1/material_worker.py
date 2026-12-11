@@ -47,7 +47,7 @@ def extract(path):
         try:
             from pypdf import PdfReader
         except ImportError:
-            raise ValueError("PDF import needs the pdf extra: python -m pip install -e '.[pdf]'") from None
+            raise ValueError("PDF import needs the pdf extra: uv tool install --force 'agen1[pdf]' (or pip install 'agen1[pdf]')") from None
         import io
         reader = PdfReader(io.BytesIO(raw))
         if reader.is_encrypted and not reader.decrypt(''):

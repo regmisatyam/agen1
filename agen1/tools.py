@@ -338,7 +338,7 @@ class Tools:
         if raw.startswith(b"%PDF"):
             text = await self.pdf_text(raw, "page-" + hashlib.sha256(url.encode()).hexdigest()[:12])
             if text is None:
-                raise ValueError("The URL is a PDF, and PDF text extraction is not installed (pip install 'agen1-research[pdf]')")
+                raise ValueError("The URL is a PDF, and PDF text extraction is not installed (uv tool install --force 'agen1[pdf]')")
             evidence = "pdf_excerpt"
         else:
             text, evidence = page_text(raw), "page_text"

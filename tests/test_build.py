@@ -947,7 +947,7 @@ class CommandTests(Fixture):
         with patch('agen1.cli.open_backend', side_effect=ImportError):
             code, _, err = await asyncio.to_thread(self.cli, 'memory', 'search', 'anything')
         self.assertEqual(code, 1)
-        self.assertIn("pip install -e '.[memory]'", err)
+        self.assertIn("agen1[all]", err)
         with patch('agen1.cli.open_backend', return_value=(FakeMem0(), 'fake store')):
             code, out, _ = await asyncio.to_thread(self.cli, 'memory', 'add', 'Remember: use bisect')
             self.assertEqual(code, 0)

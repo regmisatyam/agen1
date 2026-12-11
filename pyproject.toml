@@ -3,21 +3,40 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "agen1-research"
-version = "0.2.0"
+name = "agen1"
+dynamic = ["version"]
 description = "Local-first autonomous research lab: literature research, hypotheses, code, live benchmarks, and a cited paper"
 readme = "README.md"
 requires-python = ">=3.11"
+keywords = ["research", "agent", "llm", "autonomous", "cli", "vllm", "ollama"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = []
 
 [project.optional-dependencies]
 pdf = ["pypdf>=5,<7"]
 # Long-term memory across runs: mem0 with a local, CPU-only embedder.
 memory = ["mem0ai>=2.2,<3", "fastembed>=0.3.1"]
-all = ["agen1-research[pdf,memory]"]
+all = ["agen1[pdf,memory]"]
+
+[project.urls]
+Homepage = "https://github.com/regmisatyam/agen1-research-agent"
+Issues = "https://github.com/regmisatyam/agen1-research-agent/issues"
 
 [project.scripts]
 agen1 = "agen1.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "agen1.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["agen1*"]

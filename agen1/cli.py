@@ -149,7 +149,8 @@ async def doctor(args):
     print(f'Python {sys.version.split()[0]} at {sys.executable}')
     for name in ('LOCAL_LLM_API_KEY', 'SEMANTIC_SCHOLAR_API_KEY', 'BRAVE_SEARCH_API_KEY', 'OPENALEX_API_KEY', 'MEM0_API_KEY'):
         print(f'{name}: {"set" if os.getenv(name) else "not set"}')
-    print(f'PDF extraction (pypdf): {"installed" if importlib.util.find_spec("pypdf") else "not installed; pip install -e .[pdf]"}')
+    pdf_hint = "not installed; uv tool install --force 'agen1[all]' (or pip install 'agen1[pdf]')"
+    print(f'PDF extraction (pypdf): {"installed" if importlib.util.find_spec("pypdf") else pdf_hint}')
     mem0 = importlib.util.find_spec('mem0') is not None
     print(f'Long-term memory (mem0): {"installed" if mem0 else "not installed; " + INSTALL_HINT}; store: {memory_dir()}')
     if mem0 and os.getenv('AGEN1_MEMORY_EMBEDDER', 'fastembed').startswith('fastembed') and importlib.util.find_spec('fastembed') is None:
@@ -389,10 +390,36 @@ def execute(config, compact=False):
     return 0 if summary['notes'] or (summary.get('build') or {}).get('results') else 2
 
 
+def self_update():
+    """Upgrade an installed agen1 with the tool that installed it (uv, pipx, or pip)."""
+    import subprocess
+    exe = Path(sys.executable).resolve().as_posix()
+    if '/uv/tools/' in exe and shutil.which('uv'):
+        command = ['uv', 'tool', 'upgrade', 'agen1']
+    elif '/pipx/venvs/' in exe and shutil.which('pipx'):
+        command = ['pipx', 'upgrade', 'agen1']
+    else:
+        command = [sys.executable, '-m', 'pip', 'install', '--upgrade', 'agen1[all]']
+    print('Running: ' + ' '.join(command))
+    try:
+        return subprocess.call(command)
+    except OSError as e:
+        print(f'Error: {e}', file=sys.stderr)
+        return 1
+
+
 def main(argv=None):
     # Keys and endpoints in ./.env (or AGEN1_ENV_FILE) apply unless already set in the shell.
     load_env_file(os.getenv('AGEN1_ENV_FILE', '.env'))
+    # Then the user-wide one, so an installed agen1 works from any directory.
+    load_env_file(Path(os.getenv('AGEN1_HOME') or Path.home() / '.agen1') / '.env')
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] in (['--version'], ['-V'], ['version']):
+        from . import __version__
+        print(f'agen1 {__version__}')
+        return 0
+    if argv[:1] in (['update'], ['upgrade']):
+        return self_update()
     # No command, or a question and options: the interactive session, like `claude`.
     if not argv or (argv[0] not in COMMANDS and argv[0] not in ('-h', '--help')):
         from .interactive import interactive
