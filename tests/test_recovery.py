@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, patch
 from agen1 import http_worker
 from agen1.config import Config
 from agen1.engine import Engine, excerpt_note, key_terms
-from agen1.network import HTTP, HTTPError, LLM, extract_json, parse_actions, strip_reasoning
+from agen1.network import HTTP, HTTPError, LLM, THINKING_OFF, Reply, extract_json, parse_actions, strip_reasoning
 from agen1.cli import parser
 from agen1.storage import Journal, Store, brief_result, shorten_notes
 from agen1.tools import Tools
@@ -55,6 +55,18 @@ class ParsingTests(unittest.TestCase):
         python = parse_actions("Let me check the workspace. {'tool': 'list_files', 'args': {'path': '.', 'deep': True}}", tools)
         self.assertEqual(python, [{'tool': 'list_files', 'args': {'path': '.', 'deep': True}}])
         self.assertEqual(parse_actions('I will search [papers]: {"tool":"search_papers","args":{"query":"x"}}', tools)[0]['tool'], 'search_papers')
+
+    def test_json_one_bracket_short_is_completed_unless_cut_off(self):
+        review = '{"issues":[{"severity":"major","problem":"Dunn variance lacks N"}]'
+        self.assertEqual(extract_json(review), {'issues': [{'severity': 'major', 'problem': 'Dunn variance lacks N'}]})
+        self.assertEqual(extract_json('```json\n' + review + '\n```')['issues'][0]['severity'], 'major')
+        self.assertEqual(extract_json('{"a": "a \\"quoted\\" [ and {", "b": [1'), {'a': 'a "quoted" [ and {', 'b': [1]})
+        self.assertEqual(parse_actions('{"tool":"shell","args":{"command":"ls"}', {'shell': None}), [{'tool': 'shell', 'args': {'command': 'ls'}}])
+        for text in (Reply(review, 'length'), '{"issues":[{"problem":"unfinished', '{"a":{"b":{"c":[1', '{"a": 1]'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                extract_json(text)
+        with self.assertRaises(ValueError):
+            parse_actions(Reply('{"tool":"shell","args":{"command":"ls"}', 'length'), {'shell': None})
 
     def test_last_tool_call_in_reasoning(self):
         from agen1.network import reasoning_actions
@@ -126,13 +138,13 @@ class EmptyReplyTests(Fixture):
         llm = LLM(self.config, self.journal, http)
         self.assertEqual(await llm.chat('a', [{'role': 'user', 'content': 'q'}]), 'answer')
         self.assertNotIn('chat_template_kwargs', bodies[0])
-        self.assertEqual(bodies[1]['chat_template_kwargs'], {'enable_thinking': False})
+        self.assertEqual(bodies[1]['chat_template_kwargs'], THINKING_OFF)
         # Reasoning filled the budget; an answer without reasoning needs no more room than usual.
         self.assertEqual(bodies[1]['max_tokens'], 100)
         self.assertEqual(llm.tokens, 200, 'tokens spent on the rejected reply must count')
         self.assertIn('reasoning_chars=400', self.events('llm_retry')[0]['summary'])
         await llm.chat('a', [{'role': 'user', 'content': 'q'}])
-        self.assertEqual(bodies[2]['chat_template_kwargs'], {'enable_thinking': False})
+        self.assertEqual(bodies[2]['chat_template_kwargs'], THINKING_OFF)
         self.assertEqual(bodies[2]['max_tokens'], 100)
 
     async def test_model_that_reasons_with_thinking_off_gets_the_soft_switch(self):
@@ -228,7 +240,7 @@ class EmptyReplyTests(Fixture):
                 with patch('agen1.network.asyncio.sleep', new=AsyncMock()):
                     self.assertEqual(await llm.chat('a', [{'role': 'user', 'content': 'q'}]), 'answer')
                 self.assertNotIn('chat_template_kwargs', bodies[0])
-                self.assertEqual(bodies[1]['chat_template_kwargs'], {'enable_thinking': False})
+                self.assertEqual(bodies[1]['chat_template_kwargs'], THINKING_OFF)
 
     async def test_other_failures_leave_reasoning_on(self):
         calls = []
@@ -251,7 +263,25 @@ class EmptyReplyTests(Fixture):
             bodies.append(body)
             return reply('answer')
         await LLM(self.config, self.journal, Transport(model)).chat('a', [{'role': 'user', 'content': 'q'}])
-        self.assertEqual(bodies[0]['chat_template_kwargs'], {'enable_thinking': False})
+        self.assertEqual(bodies[0]['chat_template_kwargs'], THINKING_OFF)
+
+    async def test_thinking_off_also_asks_for_low_reasoning_effort(self):
+        self.assertEqual(THINKING_OFF, {'enable_thinking': False, 'reasoning_effort': 'low'})
+
+    async def test_requests_use_the_configured_temperature(self):
+        self.assertEqual(Config(TOPIC, self.directory).temperature, .6)
+        self.assertEqual(parser().parse_args(['run', 'topic']).temperature, .6)
+        self.assertEqual(parser().parse_args(['run', 'topic', '--temperature', '1']).temperature, 1)
+        self.config.temperature = .9
+        bodies = []
+        def model(body):
+            bodies.append(body)
+            return reply('answer')
+        await LLM(self.config, self.journal, Transport(model)).chat('a', [{'role': 'user', 'content': 'q'}])
+        self.assertEqual(bodies[0]['temperature'], .9)
+        for bad in (-.1, 2.5, float('nan')):
+            with self.subTest(temperature=bad), self.assertRaisesRegex(ValueError, 'temperature'):
+                Config(TOPIC, self.directory, temperature=bad).validate()
 
     async def test_persistently_empty_reply_reports_the_diagnosis(self):
         http = Transport(lambda body: reply('', 'length'))
@@ -358,7 +388,7 @@ class RestartTests(Fixture):
         self.assertEqual(summary['rounds'][1]['new_notes'], 1)
         self.assertEqual(summary['notes'], 1)
         restarted = seen[-1]
-        self.assertEqual(restarted['chat_template_kwargs'], {'enable_thinking': False})
+        self.assertEqual(restarted['chat_template_kwargs'], THINKING_OFF)
         self.assertIn('search_web', restarted['messages'][0]['content'])
         # The simplified restart carries half as much per request.
         self.assertEqual(engine.context_scale, .5)
