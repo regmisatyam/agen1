@@ -150,11 +150,13 @@ class PaperWriter:
     def notice(self):
         """What the reader must know before trusting the draft: how it was made, in how long, and
         what the automated checks did and did not establish."""
-        schedule = self.schedule()
-        made = (f"Written by an AI agent (model `{self.config.model}`) in about {hours(self.config.hours * 3600)}: "
-                f"{hours(schedule['research_seconds'])} of literature research"
-                + (f", {hours(schedule['build_seconds'])} of building and running experiments" if schedule["build_seconds"] else "")
-                + f", and {hours(schedule['writing_reserve_seconds'])} of writing.")
+        # The time actually spent, not the plan: a run that finishes early would otherwise
+        # report its whole budget.
+        spent = self.timing()
+        made = (f"Written by an AI agent (model `{self.config.model}`) in about {hours(spent['total_seconds'])} "
+                f"of a {hours(self.config.hours * 3600)} budget: {hours(spent['research_seconds'])} of literature research"
+                + (f", {hours(spent['build_seconds'])} of building and running experiments" if spent["build_seconds"] else "")
+                + f", and {hours(spent['writing_seconds'])} of writing.")
         _, checked = check_status(self.verification)
         lines = [f"> **Automated draft, not peer reviewed.** {made} No person has checked it.", ">", f"> {checked}"]
         integrity = (self.build_report or {}).get("integrity") or {}
@@ -168,12 +170,12 @@ class PaperWriter:
         """How to check and reproduce the work, from what the run recorded."""
         report, lines = self.build_report, []
         if report:
-            schedule = self.schedule()
+            spent = self.timing()
             lines += ["- **Code:** `project/` in the run directory" + (f", git commit `{report['commit']}`" if report.get("commit") else "")
                       + f" ({len(report['files'])}{'+' if report.get('files_truncated') else ''} files).",
                       f"- **Computer:** {report.get('machine') or machine_summary()}.",
-                      f"- **Agent:** model `{self.config.model}`; about {hours(schedule['research_seconds'])} of literature research and "
-                      f"{hours(schedule['build_seconds'])} of building; {plural(len(self.store.state['sources']), 'source')} retrieved, "
+                      f"- **Agent:** model `{self.config.model}`; about {hours(spent['research_seconds'])} of literature research and "
+                      f"{hours(spent['build_seconds'])} of building; {plural(len(self.store.state['sources']), 'source')} retrieved, "
                       f"{plural(len(self.store.state['notes']), 'finding')} noted, {plural(len(report['tasks']), 'engineering task')}.",
                       "- **Measurements:** every benchmark run is in `benchmarks/history.jsonl`, recorded results in `results.json`, "
                       "and raw experiment outputs in `project/results/` where the build agent saved them.",
@@ -285,9 +287,12 @@ class PaperWriter:
                            + f"Session method: {json.dumps({'tool_attempts': dict(self.tool_attempts), 'tool_completions': dict(self.tool_completions), 'research_methods': [r['method'] for r in self.rounds], 'demo': self.config.demo})}"
                            + (f"\nExperiments: {experiments_json}" if experiments else "") + (f"\nFigures and tables: {catalog_json}" if catalog else "")
                            + f"\nEvidence: {json.dumps(evidence)}")
+                cut = ""
                 try:
                     paper = await self.bounded_chat("writer", [{"role": "system", "content": system}, {"role": "user", "content": request}], final=True)
                     problem = self.draft_problem(paper)
+                    if getattr(paper, "truncated", False):
+                        cut = paper
                 except (TimeoutError, RuntimeError):
                     raise
                 except Exception as error:
@@ -298,7 +303,7 @@ class PaperWriter:
                     if self.remaining(True) < 60 or self.stop.is_set() and self.remaining(True) < 120:
                         raise ValueError(problem)
                     self.journal.event("writer", "recovery", f"The one-reply draft was unusable ({problem[:300]}); writing the paper a few sections per reply")
-                    paper = await self.write_in_parts(system, request, structure)
+                    paper = await self.write_in_parts(system, request, structure, cut)
                     if problem := self.draft_problem(paper, whole=False):
                         raise ValueError(problem)
                 paper, removed = drop_unknown_citations(paper, self.store.state["sources"])
@@ -331,11 +336,20 @@ class PaperWriter:
             return "the draft cites no retrieved source by its ID"
         return ""
 
-    async def write_in_parts(self, system, request, structure):
+    async def write_in_parts(self, system, request, structure, cut_draft=""):
         """The paper written a few sections per reply, each reply seeing the parts written before
-        it. A part that fails is left out and the next one is written; the first must succeed."""
-        parts, cut = [], False
+        it. A part that fails is left out and the next one is written; the first must succeed.
+
+        cut_draft: a one-reply draft the output limit cut off. The parts it finished are kept
+        rather than asked for again; in the 13-hour inkling run, asking again for the title and
+        introduction it already had failed three times, and the paper fell back to a note dump."""
+        done, kept = finished_parts(cut_draft, structure) if cut_draft else (0, "")
+        parts, cut, written = ([kept] if kept else []), False, set(range(done))
+        if kept:
+            self.journal.event("writer", "recovery", f"Keeping the {plural(done, 'part')} of the paper the cut-off draft finished; writing the rest")
         for index, part in enumerate(paper_parts(structure)):
+            if index < done:
+                continue
             if self.remaining(True) < 30:
                 self.journal.event("writer", "recovery", f"Writing time ran out after {plural(len(parts), 'part')} of the paper")
                 break
@@ -357,10 +371,20 @@ class PaperWriter:
             cut |= getattr(text, "truncated", False)
             if text := str(text).replace(CUT_DRAFT_NOTE, "").strip():
                 parts.append(text)
+                written.add(index)
         if not parts:
             raise ValueError("No part of the paper could be written")
         self.journal.event("writer", "recovery", f"Wrote the paper in {plural(len(parts), 'part')}")
-        return "\n\n".join(parts) + (CUT_DRAFT_NOTE if cut else "")
+        missing = [heading.split(":")[0].strip("#* ")
+                   for index, part in enumerate(paper_parts(structure)) if index not in written for heading in part]
+        paper = "\n\n".join(parts)
+        if missing:
+            self.journal.event("writer", "recovery", "Sections left unwritten: " + ", ".join(missing))
+            paper += "\n\n> **Sections the model could not write:** " + ", ".join(missing) + "."
+            # The measurements must reach the paper even when the model could not write them up.
+            if any("Results" in heading for heading in missing):
+                paper += "\n" + "\n".join(self.experiment_sections())
+        return paper + (CUT_DRAFT_NOTE if cut else "")
 
     async def fact_check(self, draft, experiments):
         """Check the draft's claims against their sources and the measurements; unsupported ones are

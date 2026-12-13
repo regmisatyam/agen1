@@ -22,6 +22,8 @@ class Engine(PaperWriter):
         # The end of whichever work phase is running; remaining() and every model call obey it.
         self.phase_deadline = self.research_end
         self.phase = "starting"
+        # When each phase actually began; the schedule above is only the plan.
+        self.phase_started = {}
         self.build_report = None
         self.build_phase = None
         self.recalled = []
@@ -699,7 +701,7 @@ class Engine(PaperWriter):
         if self.remaining() < 30:
             self.journal.event("coordinator", "phase", f"Skipping the build phase: only {self.remaining():.0f}s remain before writing")
             return
-        self.phase = "build"
+        self.enter("build")
         self.build_phase = BuildPhase(self)
         try:
             self.build_report = await self.build_phase.run()
@@ -711,6 +713,22 @@ class Engine(PaperWriter):
         research = self.research_end - self.started
         return {"research_seconds": round(research), "build_seconds": round(self.build_deadline - self.research_end) if self.config.build else 0,
                 "writing_reserve_seconds": round(self.reserve)}
+
+    def enter(self, phase):
+        """Start a phase, noting when it began."""
+        self.phase = phase
+        self.phase_started.setdefault(phase, time.monotonic())
+
+    def timing(self):
+        """The time each phase actually took so far. Research runs until building or writing
+        begins, and building until writing begins. A run that finishes its work early uses far
+        less than schedule() planned: one 48-hour session was done in 13 hours."""
+        now = time.monotonic()
+        build, writing = self.phase_started.get("build"), self.phase_started.get("writing")
+        return {"total_seconds": round(now - self.started),
+                "research_seconds": round((build or writing or now) - self.started),
+                "build_seconds": round((writing or now) - build) if build else 0,
+                "writing_seconds": round(now - writing) if writing else 0}
 
     async def run(self):
         self.journal.event("coordinator", "start", f"Research topic: {self.config.topic}", hours=self.config.hours, workers=self.config.workers,
@@ -725,7 +743,7 @@ class Engine(PaperWriter):
             await self.recall_memories()
             await self.remember_feedback()
             if self.remaining() > 0:
-                self.phase = "research"
+                self.enter("research")
                 self.write_status()
                 assignments = await self.plan()
                 await self.research(assignments)
@@ -734,7 +752,7 @@ class Engine(PaperWriter):
             await self.remember_findings()
             if self.config.build and not self.stop.is_set() and not self.budget_exhausted:
                 await self.build()
-            self.phase = "writing"
+            self.enter("writing")
             generated = await self.synthesize()
             status.cancel()
             await asyncio.gather(status, return_exceptions=True)
@@ -746,7 +764,7 @@ class Engine(PaperWriter):
                        "budget_seconds": self.config.hours * 3600, "synthesis_reserve_seconds": self.reserve,
                        "tool_attempts": dict(self.tool_attempts), "tool_completions": dict(self.tool_completions),
                        "rounds": self.rounds, "workers": {name: s.stopped for name, s in self.workers.items()},
-                       "schedule": self.schedule(), "memory": self.memory.description, "memories_stored": self.memory.stored,
+                       "schedule": self.schedule(), "timing": self.timing(), "memory": self.memory.description, "memories_stored": self.memory.stored,
                        "context": self.context.status(), "iteration": self.refinement["iteration"] if self.refinement else refine.iterations(self.config.run_dir) + 1,
                        "study": self.study, "gap_rounds": self.gap_rounds}
             if self.verification:

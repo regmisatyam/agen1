@@ -148,6 +148,26 @@ class TimeSplitTests(unittest.TestCase):
             engine = Engine(config, LLM(config, journal, DemoHTTP()), Tools(config, store, journal, DemoHTTP()), store, journal)
             self.assertEqual(engine.schedule(), {'research_seconds': 3300, 'build_seconds': 0, 'writing_reserve_seconds': 300})
 
+    def test_paper_reports_the_time_spent_not_the_budget(self):
+        """The 48-hour grokking run was done in 13 hours, but its paper said it took 48: 19.2 h of
+        research, 28.7 h of building, and 5 min of writing, which was the plan."""
+        with tempfile.TemporaryDirectory() as folder:
+            config = Config('t', Path(folder), hours=48, build=True, research_time='40%')
+            journal = Journal(folder, quiet=True)
+            store = Store(folder, 't', journal)
+            engine = Engine(config, LLM(config, journal, DemoHTTP()), Tools(config, store, journal, DemoHTTP()), store, journal)
+            now = time.monotonic()
+            engine.started = now - 7200
+            engine.phase_started = {'research': now - 7200, 'build': now - 7000, 'writing': now - 60}
+            self.assertIn('in about 2.0 h of a 48.0 h budget: 3 min of literature research, 1.9 h of building and running '
+                          'experiments, and 1 min of writing.', engine.notice())
+            timing = engine.timing()
+            self.assertEqual((timing['research_seconds'], timing['build_seconds'], timing['writing_seconds']), (200, 6940, 60))
+            # A skipped build phase is not reported, and research runs until writing began.
+            engine.phase_started = {'research': now - 7200, 'writing': now - 60}
+            self.assertEqual(engine.timing()['build_seconds'], 0)
+            self.assertIn('2.0 h of literature research, and 1 min of writing.', engine.notice())
+
     def test_validation_of_new_options(self):
         Config('t', Path('.'), build=True, full_access=True).validate()
         for bad in (dict(research_time='lots'), dict(memory='maybe'), dict(max_hypotheses=0), dict(hypotheses=['  ']),
