@@ -105,6 +105,20 @@ def paper_parts(structure):
     return [lines[:first]] + [rest[i:i + 2] for i in range(0, len(rest), 2)]
 
 
+def finished_parts(draft, structure):
+    """How many of paper_parts(structure) a cut-off draft finished, and their text. A part is
+    finished once the draft has gone on to the next part's first numbered section."""
+    text = str(draft).replace(CUT_DRAFT_NOTE, "")
+    done, end = 0, 0
+    for part in paper_parts(structure)[1:]:
+        numeral = re.match(r"#+\s+([IVXLC]+\.)", part[0])
+        found = numeral and re.compile(rf"^#+\s+{re.escape(numeral[1])}", re.M).search(text, end)
+        if not found:
+            break
+        done, end = done + 1, found.start()
+    return done, text[:end].strip()
+
+
 def plural(count, noun):
     return f"{count} {noun}{'' if count == 1 else 's'}"
 

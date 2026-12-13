@@ -84,6 +84,9 @@ class Config:
     stall_seconds: float = 180
     max_restarts: int = 5
     no_reasoning: bool = False
+    # Sampling temperature. At 0.2 a reasoning model reviewing code repeated the same lines until
+    # its 32K-token output limit, every time; at 0.6 it finished in about 2K.
+    temperature: float = 0.6
     allow_shell: bool = False
     full_access: bool = False
     verbose: bool = False
@@ -130,6 +133,8 @@ class Config:
             raise ValueError("context_limit must be positive, or 0 to detect it from the server")
         if not .3 <= self.compact_at <= .95:
             raise ValueError("compact_at must be between 0.3 and 0.95 of the context window")
+        if not math.isfinite(self.temperature) or not 0 <= self.temperature <= 2:
+            raise ValueError("temperature must be between 0 and 2")
         if self.max_tokens < 0:
             raise ValueError("max_tokens must not be negative; 0 means no session cap")
         if self.context_limit and self.max_output_tokens * 2 > self.context_limit:

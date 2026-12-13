@@ -100,6 +100,11 @@ CUT_DRAFT_NOTE = "\n\n> **This draft was cut off before the model finished.** In
 # Qwen3's soft switch: a user turn ending with it gets no reasoning, even when the server ignores
 # chat_template_kwargs. Other models read it as two harmless words.
 NO_THINK = "/no_think"
+# chat_template_kwargs that ask for no reasoning, or as little as the template allows. Qwen3's
+# templates read enable_thinking; gpt-oss-style templates ignore it and read reasoning_effort.
+# One served model reasoned 32K tokens with enable_thinking false and about 50 with effort low.
+# Templates ignore the variables they do not use.
+THINKING_OFF = {"enable_thinking": False, "reasoning_effort": "low"}
 
 
 class Reply(str):
@@ -296,7 +301,7 @@ class LLM:
             room = int(self.context_limit * WINDOW_USE) - self.prompt_tokens(messages)
             max_tokens = max(1, min(output_tokens, room))
             body = {"model": self.config.model, "messages": soft_switched(messages) if self.soft_switch and self.disable_thinking else messages,
-                    "temperature": .2, "max_tokens": max_tokens, "stream": self.streaming}
+                    "temperature": self.config.temperature, "max_tokens": max_tokens, "stream": self.streaming}
             # Whether this request wanted no reasoning, by the template switch or the soft switch.
             wanted_off = self.disable_thinking
             seconds = self.request_seconds(max_tokens)
@@ -305,7 +310,7 @@ class LLM:
             if self.streaming:
                 body["stream_options"] = {"include_usage": True}
             if self.disable_thinking and self.template_kwargs_supported:
-                body["chat_template_kwargs"] = {"enable_thinking": False}
+                body["chat_template_kwargs"] = dict(THINKING_OFF)
             if structured and self.json_mode and self.json_mode_supported:
                 body["response_format"] = {"type": "json_object"}
             try:
@@ -445,19 +450,56 @@ def unwrap_reasoning(content):
     return re.sub(r"</?think>", "", content, flags=re.I).strip()
 
 
-def extract_json(text, accept=lambda value: isinstance(value, dict)):
-    """Return the first acceptable JSON value, tolerating fences and surrounding prose."""
+def extract_json(text, accept=lambda value: isinstance(value, dict), close=True):
+    """Return the first acceptable JSON value, tolerating fences and surrounding prose.
+
+    close: complete a reply whose JSON ends a bracket or two short, the model having ended its
+    turn before the last "}" (4 of 5 code reviews from one served model did). Never a reply cut
+    off at the output limit, whose last value may itself be incomplete."""
+    close = close and not getattr(text, "truncated", False)
     text = strip_reasoning(text)
-    position = 0
+    position, unclosed = 0, None
     while match := JSON_START.search(text, position):
         try:
             value, position = DECODER.raw_decode(text, match.start())
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as error:
+            # The decoder reached the end of the reply still wanting more: brackets left open.
+            if unclosed is None and text[error.pos:].strip() in ("", "```"):
+                unclosed = text[match.start():error.pos]
             position = match.start() + 1
             continue
         if accept(value):
             return value
+    if close and unclosed and (completed := closed_json(unclosed)) is not None and accept(completed):
+        return completed
     raise ValueError("Reply contained no usable JSON")
+
+
+def closed_json(fragment, most=2):
+    """The JSON fragment decoded with the brackets it leaves open closed, or None: when it ends
+    inside a string, closes a bracket it never opened, leaves more than `most` open, or still
+    does not parse."""
+    stack, in_string, escaped = [], False, False
+    for char in fragment:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            stack.append("]" if char == "[" else "}")
+        elif char in "]}" and (not stack or stack.pop() != char):
+            return None
+    if in_string or not 0 < len(stack) <= most:
+        return None
+    try:
+        return DECODER.decode(fragment.rstrip() + "".join(reversed(stack)))
+    except json.JSONDecodeError:
+        return None
 
 
 ACTION_FORMAT = 'Reply with one JSON object, for example {"tool":"search_web","args":{"query":"your search terms"}}'
@@ -607,7 +649,8 @@ def parse_actions(text, tools=None):
         actions = candidates(extract_json(text, accept), tools)
     except ValueError:
         try:
-            actions = candidates(extract_json(repaired_json(text), accept), tools)
+            # repaired_json returns plain text, so pass on whether the reply was cut off.
+            actions = candidates(extract_json(repaired_json(text), accept, close=not getattr(text, "truncated", False)), tools)
         except ValueError:
             actions = xml_actions(strip_reasoning(text)) or python_actions(strip_reasoning(text), tools)
         if not actions:
