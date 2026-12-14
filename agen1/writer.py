@@ -311,7 +311,8 @@ class PaperWriter:
                     self.journal.event("writer", "recovery", f"Removed {plural(len(removed), 'citation')} of source IDs that were never retrieved: "
                                        + ", ".join(sorted(set(removed))[:10]))
                 generated = True
-                paper = await self.fact_check(paper, experiments if has_experiments else None)
+                tables = [{"label": item["label"], "caption": item["caption"], "table": item["content"]} for item in catalog if item.get("content")]
+                paper = await self.fact_check(paper, experiments if has_experiments else None, tables)
             except Exception as e:
                 self.journal.event("writer", "recovery", f"Using evidence-only fallback draft: {type(e).__name__}: {e}")
                 paper = self.fallback_paper()
@@ -386,15 +387,16 @@ class PaperWriter:
                 paper += "\n" + "\n".join(self.experiment_sections())
         return paper + (CUT_DRAFT_NOTE if cut else "")
 
-    async def fact_check(self, draft, experiments):
-        """Check the draft's claims against their sources and the measurements; unsupported ones are
-        corrected or removed, and each problem becomes feedback for later work on this run."""
+    async def fact_check(self, draft, experiments, tables=None):
+        """Check the draft's claims against their sources and the measurements, and the tables the
+        writer was given; unsupported ones are corrected or removed, and each problem becomes feedback
+        for later work on this run."""
         budget = self.remaining(True) - 20
         if budget < 30:
             self.journal.event("fact-checker", "recovery", f"Skipping the fact-check: only {self.remaining(True):.0f}s remain")
             return draft
         try:
-            checked, report = await check_claims(self, draft, experiments, timeout=budget)
+            checked, report = await check_claims(self, draft, experiments, timeout=budget, tables=tables)
         except Exception as e:
             self.journal.event("fact-checker", "error", f"Fact-check failed; the draft is kept unchecked: {type(e).__name__}: {e}", traceback=traceback.format_exc())
             return draft

@@ -38,10 +38,40 @@ LABELS = re.compile(r"\[S[^\]]*\]|\b[HQ]\d+\b|\bRQ\d+\b|Fig\. ?\d+|Table [IVXLC]
 # unsupported, and the paper's notice says the fact-check failed.
 REMOVAL_CAP = 0.4
 UNSUPPORTED_MARK = " *[unsupported by its evidence, per the automated fact-check]*"
+# Abbreviations a sentence does not end at, as in "Fig. 7", "et al. 2022", "e.g. Adam" or "vs. 3".
+# Split there, a claim is half a sentence, and removing it leaves the other half behind.
+NOT_AN_END = re.compile(r"(?:\b(?:Figs?|figs?|Eqs?|eqs?|Secs?|Tabs?|Refs?|Vol|No|Ch|Thm|vs|Vs|al|cf|Cf|approx|resp|pp)|\b[eE]\.g|\b[iI]\.e)\.$")
+# Where the experiment records come first when they must be cut to fit a request: the measurements
+# the paper reports before the plans behind them.
+RECORDS_ORDER = ("recorded_results", "benchmarks_measured_by_engine", "tables", "earlier_iteration_results", "integrity", "hypotheses")
+RECORDS_CUT = ('\nThe experiment records were cut to fit this request. For a claim about this study\'s experiments whose numbers are not in the part '
+               'shown, return the verdict "unchecked", which leaves the sentence as written: a number missing from cut records is not evidence against it.')
 
 
 def words(text):
     return {w.lower() for w in re.findall(r"[A-Za-z][A-Za-z0-9-]{3,}|\d+(?:\.\d+)?", text)}
+
+
+def sentences(text):
+    """Split prose into sentences, but not at abbreviations such as "Fig." or "et al."."""
+    found, start = [], 0
+    for end in re.finditer(r"[.!?]\s+(?=[A-Z0-9])", text):
+        if end.group().startswith(".") and NOT_AN_END.search(text[start:end.start() + 1]):
+            continue
+        found.append(text[start:end.start() + 1])
+        start = end.end()
+    return found + [text[start:]]
+
+
+def records_text(experiments, tables, limit):
+    """(the experiment records as JSON, whether they are whole) within `limit` characters.
+    The measurements come first, so a cut drops plans and file lists before results."""
+    records = dict(experiments or {})
+    if tables:
+        records["tables"] = tables
+    ordered = {k: records[k] for k in RECORDS_ORDER if k in records} | {k: v for k, v in records.items() if k not in RECORDS_ORDER}
+    text = json.dumps(ordered, ensure_ascii=False)
+    return (text, True) if len(text) <= limit else (text[:limit], False)
 
 
 def claims(draft, measurements=False):
@@ -57,7 +87,7 @@ def claims(draft, measurements=False):
         if not text or text.startswith(NOT_PROSE) or re.search(r"reference|bibliograph|appendix", section, re.I):
             continue
         text = re.sub(r"^(?:[-*+]|\d+\.)\s+", "", text)
-        for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", text):
+        for sentence in sentences(text):
             sentence = sentence.strip()
             if len(sentence) < 30 or sentence in found:
                 continue
@@ -125,9 +155,10 @@ def tidy(draft):
     return re.sub(r"\n{3,}", "\n\n", draft)
 
 
-async def check(engine, draft, experiments=None, timeout=None):
+async def check(engine, draft, experiments=None, timeout=None, tables=None):
     """Fact-check a draft that cites [Sxxxxxxxxxx] source IDs. Returns (the draft with unsupported
-    claims rewritten or removed, a report). Never raises: an unusable checker leaves the draft as is."""
+    claims rewritten or removed, a report). Never raises: an unusable checker leaves the draft as is.
+    `tables` are the tables the writer was given, so numbers taken from them can be checked."""
     e = engine
     report = {"claims": 0, "checked": 0, "unchecked": 0, "supported": 0, "corrected": 0, "removed": 0, "kept": 0, "issues": []}
     found = claims(draft, measurements=bool(experiments))
@@ -135,16 +166,19 @@ async def check(engine, draft, experiments=None, timeout=None):
     found = found[:MAX_CLAIMS]
     if not found:
         return draft, report
-    records = json.dumps(experiments, ensure_ascii=False)[:8000] if experiments else ""
+    # The checker sees the same records the writer wrote from, whole when a request can hold them:
+    # a claim checked against a cut copy is judged by what the cut left out.
+    half = int(e.llm.prompt_chars(final=True) * 0.5) - len(CHECKER)
+    records, whole = records_text(experiments, tables, max(8000, half - 6000)) if experiments else ("", True)
     items = [{"claim": i, "sentence": c["sentence"], "section": c["section"],
               "evidence": evidence_for(e.store, c) if c["kind"] == "source" else "this study's experiment records, below"}
              for i, c in enumerate(found, 1)]
-    budget = max(6000, min(36000, int(e.llm.prompt_chars(final=True) * 0.5) - len(CHECKER) - len(records)))
+    budget = max(6000, min(36000, half - len(records)))
 
     async def ask(group):
         content = json.dumps({"claims": group}, ensure_ascii=False)
         if any(isinstance(item["evidence"], str) for item in group):
-            content += f"\nExperiment records: {records}"
+            content += f"\nExperiment records: {records}" + ("" if whole else RECORDS_CUT)
         response = await e.bounded_chat("fact-checker", [{"role": "system", "content": CHECKER}, {"role": "user", "content": content}],
                                         final=True, structured=True)
         checks = extract_json(response).get("checks")

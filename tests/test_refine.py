@@ -18,7 +18,7 @@ from agen1.interactive import Session
 from agen1.network import LLM
 from agen1.storage import Journal, Store
 from agen1.tools import Tools
-from agen1.verify import check, status
+from agen1.verify import check, records_text, sentences, status
 
 
 TOPIC = 'Long-context extension of open-weight LLMs'
@@ -268,6 +268,56 @@ class FactCheckTests(Base):
         self.assertIn('6 unsupported claims remain, marked in the text', line)
         self.assertEqual(status(None)[0], False)
         self.assertTrue(status({'claims': 3, 'checked': 3, 'supported': 3, 'corrected': 0, 'removed': 0, 'kept': 0, 'unchecked': 0})[0])
+
+    async def test_sentences_are_not_split_at_abbreviations(self):
+        text = ('The gradient-norm curves (Fig. 7) show elevated norms at lr = 3e-3. Nanda et al. 2023 saw it too, e.g. Adam with wd = 1.0 vs. 3 seeds. '
+                'It took 50 ms. The end!')
+        self.assertEqual(sentences(text), ['The gradient-norm curves (Fig. 7) show elevated norms at lr = 3e-3.',
+                                           'Nanda et al. 2023 saw it too, e.g. Adam with wd = 1.0 vs. 3 seeds.', 'It took 50 ms.', 'The end!'])
+        removed = '# P\n\n## V. Results\nThe gradient-norm curves (Fig. 7) show norms of 4.2 at lr = 3e-3. Test accuracy was 0.98 over 3 seeds.\n'
+
+        def model(body):
+            group = json.loads(body['messages'][1]['content'].split('\nExperiment records: ')[0])['claims']
+            return json.dumps({'checks': [{'claim': c['claim'], 'verdict': 'unsupported' if 'Fig.' in c['sentence'] else 'supported', 'revision': ''} for c in group]})
+        fixed, report = await check(self.engine(model), removed, {'recorded_results': [{'hypothesis': 'H1', 'metrics': {'test': 0.98}}]})
+        self.assertEqual((report['claims'], report['removed']), (2, 1))
+        self.assertNotIn('Fig', fixed, 'the whole sentence goes, not the part before "Fig."')
+        self.assertIn('Test accuracy was 0.98 over 3 seeds.', fixed)
+
+    async def test_the_checker_sees_the_whole_records_and_the_tables(self):
+        results = [{'hypothesis': f'H{i}', 'summary': 'x' * 3000, 'metrics': {'t_grok': 1000 + i}} for i in range(6)]
+        experiments = {'hypotheses': [{'id': 'H5', 'statement': 'width'}], 'project_files': ['a.py'] * 50, 'recorded_results': results}
+        tables = [{'label': 'Table I', 'caption': 'Widths', 'table': '| width | T_grok |\n| 32 | 2850 |'}]
+        draft = '# P\n\n## V. Results\nWidth 32 grokked at 2,850 steps and H5 reached 1005 steps.\n'
+        seen = []
+
+        def model(body):
+            seen.append(body['messages'][1]['content'])
+            group = json.loads(seen[-1].split('\nExperiment records: ')[0])['claims']
+            return json.dumps({'checks': [{'claim': c['claim'], 'verdict': 'supported'} for c in group]})
+        await check(self.engine(model), draft, experiments, tables=tables)
+        records = seen[0].split('\nExperiment records: ')[1]
+        self.assertGreater(len(records), 18000, 'not cut at 8,000 characters')
+        self.assertIn('"t_grok": 1005', records)
+        self.assertIn('| 32 | 2850 |', records)
+        self.assertLess(records.index('recorded_results'), records.index('project_files'), 'measurements first')
+        self.assertNotIn('cut to fit', seen[0])
+        text, whole = records_text(experiments, tables, 9000)
+        self.assertEqual((len(text), whole), (9000, False))
+        self.assertTrue(text.startswith('{"recorded_results"'))
+
+    async def test_claims_the_cut_records_cannot_settle_stay_unchecked(self):
+        draft = '# P\n\n## V. Results\nWidth 32 grokked at 2,850 steps over 3 seeds.\n'
+
+        def model(body):
+            content = body['messages'][1]['content']
+            self.assertIn('cut to fit', content)
+            group = json.loads(content.split('\nExperiment records: ')[0])['claims']
+            return json.dumps({'checks': [{'claim': c['claim'], 'verdict': 'unchecked'} for c in group]})
+        engine = self.engine(model)
+        engine.llm.prompt_chars = lambda final=False: 20000
+        fixed, report = await check(engine, draft, {'recorded_results': [{'summary': 'x' * 30000}]})
+        self.assertEqual((fixed, report['checked'], report['unchecked'], report['removed']), (draft, 0, 1, 0))
 
     async def test_an_unusable_checker_leaves_the_draft_alone(self):
         sid = self.source()
