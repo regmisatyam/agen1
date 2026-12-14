@@ -92,6 +92,8 @@ def add_run_options(run):
                      help='Recovery rounds for failed researchers. The build phase keeps fixing failed tasks until its time ends, '
                           'pausing between attempts after this many failures in a row (default: 5)')
     run.add_argument('--no-reasoning', action='store_true', help='Ask the server to skip model reasoning, or keep it low, from the start (chat_template_kwargs enable_thinking=false, reasoning_effort=low)')
+    run.add_argument('--no-native-tools', dest='native_tools', action='store_false',
+                     help="Do not list the agents' tools in the request's tools field; ask for tool calls as JSON text only")
     run.add_argument('--temperature', type=float, default=float(os.getenv('AGEN1_TEMPERATURE') or 0.6),
                      help='Sampling temperature of every request (env: AGEN1_TEMPERATURE; default: 0.6). '
                           'Low values can make reasoning models repeat themselves until the output limit')

@@ -87,6 +87,8 @@ class Config:
     # Sampling temperature. At 0.2 a reasoning model reviewing code repeated the same lines until
     # its 32K-token output limit, every time; at 0.6 it finished in about 2K.
     temperature: float = 0.6
+    # List agents' tools in the OpenAI "tools" field and accept tool_calls replies, beside JSON actions in text.
+    native_tools: bool = True
     allow_shell: bool = False
     full_access: bool = False
     verbose: bool = False
