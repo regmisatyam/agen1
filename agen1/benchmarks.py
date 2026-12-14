@@ -2,7 +2,7 @@
 
 The builder writes project/benchmarks.json. The engine re-runs it on a snapshot of the
 project while the builder keeps writing, and `agen1 bench` runs it on demand. Every run
-is appended to benchmarks/history.jsonl; BENCHMARKS.md is the human-readable scoreboard."""
+is appended to benchmarks/history.jsonl; BENCHMARKS.md is the human-readable scoreboard. """
 import ast
 import asyncio
 import datetime as dt
