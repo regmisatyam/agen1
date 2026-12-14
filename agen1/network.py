@@ -148,6 +148,12 @@ class LLM:
         # JSON output (response_format json_object), unless the server rejects it.
         self.json_mode = False
         self.json_mode_supported = True
+        # Requests from agents with tools also list them in the OpenAI "tools" field, so a model that
+        # calls tools in its own format is answered with tool_calls. Servers drop such a call when the
+        # request lists no tools: the reply then has reasoning, no answer, and finish_reason "stop".
+        # Off for the session once the server rejects the field.
+        self.native_tools = config.native_tools
+        self.dropped_seen = False
         # Streaming keeps bytes flowing, because some network paths stall silent
         # responses after a few seconds, and it preserves partial text.
         self.streaming = True
@@ -296,9 +302,12 @@ class LLM:
         base_output = output_tokens = self.output_budget(final)
         diagnosis = "no response"
         partial = ""
+        definitions = tool_definitions(tools, messages) if tools else []
         for attempt in range(3):
+            listed = bool(definitions) and self.native_tools
             # Retries raise the output budget, which must not push past the window.
-            room = int(self.context_limit * WINDOW_USE) - self.prompt_tokens(messages)
+            room = (int(self.context_limit * WINDOW_USE) - self.prompt_tokens(messages)
+                    - (int(len(json.dumps(definitions)) / self.chars_per_token) if listed else 0))
             max_tokens = max(1, min(output_tokens, room))
             body = {"model": self.config.model, "messages": soft_switched(messages) if self.soft_switch and self.disable_thinking else messages,
                     "temperature": self.config.temperature, "max_tokens": max_tokens, "stream": self.streaming}
@@ -311,7 +320,10 @@ class LLM:
                 body["stream_options"] = {"include_usage": True}
             if self.disable_thinking and self.template_kwargs_supported:
                 body["chat_template_kwargs"] = dict(THINKING_OFF)
-            if structured and self.json_mode and self.json_mode_supported:
+            if listed:
+                body["tools"] = definitions
+            # JSON output mode would keep the model from answering with a tool call.
+            elif structured and self.json_mode and self.json_mode_supported:
                 body["response_format"] = {"type": "json_object"}
             try:
                 data = await self.http.json(self.config.base_url.rstrip("/") + "/chat/completions", headers=self.headers(), body=body, **deadline)
@@ -327,6 +339,9 @@ class LLM:
                     messages = self.fit(agent, messages, base_output)
                     continue
                 # Drop optional request features one at a time if the server rejects them.
+                if not overflow and "HTTP 400" in str(e) and "tools" in body and re.search(r"\btools?\b|tool.choice|function", str(e), re.I):
+                    self.drop_native_tools(agent, e)
+                    continue
                 if not overflow and "HTTP 400" in str(e) and "response_format" in body:
                     self.json_mode_supported = False
                     self.journal.event(agent, "recovery", "The server rejected response_format json_object; asking for JSON in the prompt only")
@@ -336,6 +351,9 @@ class LLM:
                     continue
                 if not overflow and "HTTP 400" in str(e) and self.streaming:
                     self.streaming = False
+                    continue
+                if not overflow and "HTTP 400" in str(e) and "tools" in body:
+                    self.drop_native_tools(agent, e)
                     continue
                 # Reasoning can outlast the request timeout, so retry without it.
                 if "exceeded" in str(e) or "TimeoutError" in str(e):
@@ -348,7 +366,11 @@ class LLM:
                 continue
             choice = data["choices"][0]
             message, finish_reason = choice["message"], choice.get("finish_reason")
-            content = strip_reasoning(message.get("content"))
+            # A native tool call is the answer, in place of any prose beside it ("Let me look first.").
+            called = tool_call_text(message.get("tool_calls"))
+            content = called or strip_reasoning(message.get("content"))
+            if called and finish_reason == "tool_calls":
+                finish_reason = "stop"
             usage = (data.get("usage") or {}).get("total_tokens")
             # Rejected replies still consumed server tokens, so count them too.
             self.tokens += int(usage) if isinstance(usage, (int, float)) and usage > 0 else sum(len(m["content"]) for m in messages) // 4 + len(content) // 4
@@ -379,7 +401,16 @@ class LLM:
             # reasoning parsers file a whole reply there when thinking is off, or when the model
             # opens <think> and ends its turn without closing it. Asking again gets the same reply.
             misfiled = (reasoning or unwrap_reasoning(message.get("content"))).strip()
-            if misfiled and finish_reason == "stop" and self.thinking_off():
+            # Output the server counted but did not return was a reply of its own, most likely a tool
+            # call in the model's format: then the reasoning is only the thinking before it.
+            dropped = unreturned_tokens(data)
+            if misfiled and dropped > DROPPED_TOKENS and not self.dropped_seen:
+                self.dropped_seen = True
+                self.journal.event(agent, "recovery", f"The server counted {dropped} output tokens beyond the reasoning but returned no answer "
+                                   "text: probably a tool call in the model's own format, which servers drop when a request lists "
+                                   "no tools" + ("" if self.native_tools else " (this server rejected the tools field)")
+                                   + "; the reasoning is not used as the answer")
+            if misfiled and finish_reason == "stop" and self.thinking_off() and dropped <= DROPPED_TOKENS:
                 if not self.misfiled_seen:
                     self.misfiled_seen = True
                     self.journal.event(agent, "recovery", "The server returned the model's answer as reasoning text, with no answer "
@@ -412,12 +443,76 @@ class LLM:
             return self.accept(agent, partial, "interrupted", final, output_tokens)
         raise ValueError(f"Model returned empty/non-text content ({diagnosis})")
 
+    def drop_native_tools(self, agent, error):
+        self.native_tools = False
+        self.journal.event(agent, "recovery", f"The server rejected the tools field ({str(error)[:160]}); "
+                           "requests now ask for tool calls as JSON text only")
+
     def accept(self, agent, content, finish_reason, final, output_tokens=0, reasoning=""):
         if final and finish_reason in ("length", "interrupted"):
             content += CUT_DRAFT_NOTE
         self.journal.event(agent, "llm_response", "Received model response" + (" (cut off)" if finish_reason in ("length", "interrupted") else ""),
                            content=content, finish_reason=finish_reason, total_tokens=self.tokens)
         return Reply(content, finish_reason, output_tokens, reasoning)
+
+
+# Output tokens a reply may count beyond its reasoning and answer text: the template's own markers
+# (channel names, end tokens) took 6-8 on one served model; a dropped tool call took 45-50.
+DROPPED_TOKENS = 16
+# JSON types of tool arguments, by name, for tool definitions; the rest are strings.
+ARG_TYPES = {"offset": {"type": "integer"}, "limit": {"type": "integer"}, "tail": {"type": "integer"},
+             "timeout": {"type": "number"}, "metrics": {"type": "object"},
+             "citations": {"type": "array", "items": {"type": "string"}}, "names": {"type": "array", "items": {"type": "string"}}}
+# "- note(text: str, citations: list[str], quote: str = ""): save a finding ...", as tool lists in prompts
+# read, or several tools sharing a line: "- search_web(query: str), fetch_page(url: str): look up ...".
+TOOL_LINE = re.compile(r"^- ((?:\w+\([^()]*\)(?:, )?)+): (.+)$", re.M)
+
+
+def tool_definitions(tools, messages=()):
+    """OpenAI-style function definitions of `tools` (name: (required, optional) arguments, or just
+    names), described as the tool list in the system prompt describes them. When the prompt lists
+    tools, only those are defined: recall, say, is offered only with long-term memory on."""
+    described = {}
+    for message in messages:
+        if message["role"] == "system":
+            for signatures, text in TOOL_LINE.findall(message["content"]):
+                for name in re.findall(r"(\w+)\(", signatures):
+                    described.setdefault(name, f"{signatures}: {text}"[:500])
+    definitions = []
+    for name in (name for name in tools if not described or name in described):
+        required, optional = tools[name] if isinstance(tools, dict) and tools[name] else ((), ())
+        properties = {arg: dict(ARG_TYPES.get(arg, {"type": "string"})) for arg in (*required, *optional)}
+        definitions.append({"type": "function", "function": {
+            "name": name, "description": described.get(name, name.replace("_", " ")),
+            "parameters": {"type": "object", "properties": properties, "required": list(required)}}})
+    return definitions
+
+
+def tool_call_text(calls):
+    """Native tool calls from the server as agen1's action JSON (one object, or an array), or ""."""
+    actions = []
+    for call in calls if isinstance(calls, list) else []:
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict) or not function.get("name"):
+            continue
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = DECODER.decode(arguments) if arguments.strip() else {}
+            except json.JSONDecodeError:
+                pass  # parse_actions reports the broken arguments to the model
+        actions.append({"tool": function["name"], "args": {} if arguments is None else arguments})
+    return json.dumps(actions[0] if len(actions) == 1 else actions, ensure_ascii=False) if actions else ""
+
+
+def unreturned_tokens(data):
+    """Output tokens the server counted beyond the reasoning in a reply with no answer text, or 0
+    when it does not report both counts."""
+    usage = data.get("usage") or {}
+    output, reasoning = usage.get("completion_tokens"), (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+    if isinstance(output, int) and isinstance(reasoning, int) and reasoning > 0:
+        return max(0, output - reasoning)
+    return 0
 
 
 def soft_switched(messages):

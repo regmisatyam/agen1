@@ -16,7 +16,8 @@ from unittest.mock import AsyncMock, patch
 from agen1 import http_worker
 from agen1.config import Config
 from agen1.engine import Engine, excerpt_note, key_terms
-from agen1.network import HTTP, HTTPError, LLM, THINKING_OFF, Reply, extract_json, parse_actions, strip_reasoning
+from agen1.network import (HTTP, HTTPError, LLM, THINKING_OFF, Reply, extract_json, parse_actions, strip_reasoning,
+                           tool_call_text, tool_definitions)
 from agen1.cli import parser
 from agen1.storage import Journal, Store, brief_result, shorten_notes
 from agen1.tools import Tools
@@ -67,6 +68,30 @@ class ParsingTests(unittest.TestCase):
                 extract_json(text)
         with self.assertRaises(ValueError):
             parse_actions(Reply('{"tool":"shell","args":{"command":"ls"}', 'length'), {'shell': None})
+
+    def test_tool_definitions_follow_the_argument_tables_and_the_prompt(self):
+        from agen1.tools import TOOL_ARGS, TOOL_HELP
+        definitions = {d['function']['name']: d['function'] for d in tool_definitions(TOOL_ARGS, [{'role': 'system', 'content': TOOL_HELP}])}
+        self.assertEqual(set(definitions), set(TOOL_ARGS) - {'recall'}, 'recall is in the prompt only with memory on')
+        note = definitions['note']
+        self.assertTrue(note['description'].startswith('note(text: str, citations: list[str], quote: str = ""): save an evidence-backed finding'))
+        self.assertEqual(note['parameters'], {'type': 'object', 'required': ['text', 'citations'], 'properties': {
+            'text': {'type': 'string'}, 'citations': {'type': 'array', 'items': {'type': 'string'}}, 'quote': {'type': 'string'}}})
+        self.assertEqual(definitions['read_source']['parameters']['properties']['offset'], {'type': 'integer'})
+        unlisted = tool_definitions(TOOL_ARGS, [{'role': 'system', 'content': 'Reply with JSON.'}])
+        self.assertEqual(len(unlisted), len(TOOL_ARGS), 'with no tool list in the prompt, every tool is defined')
+        self.assertEqual(unlisted[0]['function']['description'], 'search papers')
+        self.assertEqual(tool_definitions({'shell'})[0]['function']['parameters'], {'type': 'object', 'properties': {}, 'required': []})
+
+    def test_native_tool_calls_become_actions(self):
+        call = lambda name, arguments: {'id': 'c1', 'type': 'function', 'function': {'name': name, 'arguments': arguments}}
+        self.assertEqual(json.loads(tool_call_text([call('shell', '{"command":"ls -la"}')])), {'tool': 'shell', 'args': {'command': 'ls -la'}})
+        both = json.loads(tool_call_text([call('read_file', {'path': 'a'}), call('list_files', '')]))
+        self.assertEqual(both, [{'tool': 'read_file', 'args': {'path': 'a'}}, {'tool': 'list_files', 'args': {}}])
+        self.assertEqual(tool_call_text(None), '')
+        self.assertEqual(tool_call_text([{'function': {'arguments': '{}'}}]), '', 'a call with no name is no action')
+        with self.assertRaises(ValueError):
+            parse_actions(tool_call_text([call('shell', '{"command": "ls')]), {'shell': None})
 
     def test_last_tool_call_in_reasoning(self):
         from agen1.network import reasoning_actions
@@ -265,6 +290,55 @@ class EmptyReplyTests(Fixture):
         await LLM(self.config, self.journal, Transport(model)).chat('a', [{'role': 'user', 'content': 'q'}])
         self.assertEqual(bodies[0]['chat_template_kwargs'], THINKING_OFF)
 
+    async def test_tools_are_listed_and_a_native_tool_call_is_the_answer(self):
+        """The inkling grokking run, iteration 2: with no tools listed, the server dropped the model's
+        tool call and returned only its reasoning ("Let me check the workspace state first.")."""
+        self.config.no_reasoning = True
+        bodies = []
+        def model(body):
+            bodies.append(body)
+            return reply('Let me look first.', 'tool_calls', reasoning_content='Check files.', tool_calls=[
+                {'id': 'c1', 'type': 'function', 'function': {'name': 'shell', 'arguments': '{"command":"ls -la"}'}}])
+        llm = LLM(self.config, self.journal, Transport(model))
+        llm.json_mode = True
+        answer = await llm.chat('a', [{'role': 'system', 'content': '- shell(command: str): run a command.'}, {'role': 'user', 'content': 'q'}],
+                                structured=True, tools={'shell': (('command',), ())})
+        self.assertEqual(parse_actions(answer), [{'tool': 'shell', 'args': {'command': 'ls -la'}}])
+        self.assertEqual(answer.finish_reason, 'stop')
+        self.assertEqual(bodies[0]['tools'], [{'type': 'function', 'function': {'name': 'shell', 'description': 'shell(command: str): run a command.',
+                                               'parameters': {'type': 'object', 'properties': {'command': {'type': 'string'}}, 'required': ['command']}}}])
+        self.assertNotIn('response_format', bodies[0], 'JSON output mode would rule out a tool call')
+        await llm.chat('a', [{'role': 'user', 'content': 'plan'}])
+        self.assertNotIn('tools', bodies[1], 'requests without tools list none')
+        self.config.native_tools = False
+        await LLM(self.config, self.journal, Transport(model)).chat('a', [{'role': 'user', 'content': 'q'}], tools={'shell': None})
+        self.assertNotIn('tools', bodies[2], '--no-native-tools')
+
+    async def test_a_server_that_rejects_tools_gets_json_text_requests(self):
+        bodies = []
+        def model(body):
+            bodies.append(body)
+            if 'tools' in body:
+                raise HTTPError('HTTP 400: "auto" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set', False)
+            return reply('{"tool":"shell","args":{"command":"ls"}}')
+        llm = LLM(self.config, self.journal, Transport(model))
+        self.assertEqual(parse_actions(await llm.chat('a', [{'role': 'user', 'content': 'q'}], tools={'shell': None}))[0]['tool'], 'shell')
+        await llm.chat('a', [{'role': 'user', 'content': 'q'}], tools={'shell': None})
+        self.assertEqual(['tools' in b for b in bodies], [True, False, False])
+        self.assertIn('rejected the tools field', ' '.join(e['summary'] for e in self.events('recovery')))
+
+    async def test_reasoning_is_not_the_answer_when_the_server_dropped_output(self):
+        self.config.no_reasoning = True
+        usage = lambda output, reasoning: {'total_tokens': 100, 'completion_tokens': output, 'completion_tokens_details': {'reasoning_tokens': reasoning}}
+        dropped = {**reply('', reasoning_content='Let me check the workspace state first.'), 'usage': usage(113, 65)}
+        llm = LLM(self.config, self.journal, Transport(lambda body: dropped))
+        with patch('agen1.network.asyncio.sleep', new=AsyncMock()), self.assertRaisesRegex(ValueError, 'empty/non-text'):
+            await llm.chat('a', [{'role': 'user', 'content': 'q'}])
+        self.assertIn('48 output tokens beyond the reasoning', ' '.join(e['summary'] for e in self.events('recovery')))
+        misfiled = {**reply('', reasoning_content='{"tool":"finish","args":{}}'), 'usage': usage(20, 14)}
+        answer = await LLM(self.config, self.journal, Transport(lambda body: misfiled)).chat('a', [{'role': 'user', 'content': 'q'}])
+        self.assertEqual(answer, '{"tool":"finish","args":{}}', 'an answer the server filed as reasoning is still used')
+
     async def test_thinking_off_also_asks_for_low_reasoning_effort(self):
         self.assertEqual(THINKING_OFF, {'enable_thinking': False, 'reasoning_effort': 'low'})
 
@@ -272,6 +346,8 @@ class EmptyReplyTests(Fixture):
         self.assertEqual(Config(TOPIC, self.directory).temperature, .6)
         self.assertEqual(parser().parse_args(['run', 'topic']).temperature, .6)
         self.assertEqual(parser().parse_args(['run', 'topic', '--temperature', '1']).temperature, 1)
+        self.assertTrue(parser().parse_args(['run', 'topic']).native_tools)
+        self.assertFalse(parser().parse_args(['run', 'topic', '--no-native-tools']).native_tools)
         self.config.temperature = .9
         bodies = []
         def model(body):
@@ -631,6 +707,16 @@ class StreamingTests(unittest.TestCase):
         self.assertEqual(result['choices'][0]['message']['content'], 'Hello')
         self.assertEqual(result['choices'][0]['finish_reason'], 'stop')
         self.assertEqual(result['usage']['total_tokens'], 42)
+
+    def test_streamed_tool_call_is_assembled(self):
+        call = lambda **fields: {'choices': [{'delta': {'tool_calls': [{'index': 0, **fields}]}, 'finish_reason': None}]}
+        body = sse(delta(reasoning='Look first.'), call(id='c1', type='function', function={'name': 'shell', 'arguments': ''}),
+                   call(function={'arguments': '{"command":'}), call(function={'arguments': '"ls"}'}), delta(finish='tool_calls'))
+        message = self.run_stream(lambda *a, **k: FakeResponse(body, self.EVENT))['choices'][0]
+        self.assertEqual(message['message']['tool_calls'], [{'id': 'c1', 'type': 'function', 'function': {'name': 'shell', 'arguments': '{"command":"ls"}'}}])
+        self.assertEqual(message['finish_reason'], 'tool_calls')
+        plain = self.run_stream(lambda *a, **k: FakeResponse(sse(delta('Hi', 'stop')), self.EVENT))['choices'][0]['message']
+        self.assertNotIn('tool_calls', plain)
 
     def test_reasoning_only_stream_reports_empty_content(self):
         body = sse(delta(reasoning='thinking'), delta(finish='length'))
@@ -1467,6 +1553,8 @@ class ProsePlanTests(Fixture):
 
     async def test_a_plan_in_prose_is_turned_into_its_first_action(self):
         self.config.max_restarts = 0
+        # JSON output mode is used only when requests do not list the tools.
+        self.config.native_tools = False
         model, bodies = self.researcher('{"tool":"search_papers","args":{"query":"TOON token efficiency"}}')
         engine = self.build(Transport(model))
         await engine.research(['Find TOON benchmarks'])

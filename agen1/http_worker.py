@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 def read_stream(response, params):
     """Collapse an event stream into one completion, keeping text if the stream breaks."""
     content, reasoning, usage, finish_reason, size = [], [], {}, None, 0
+    # Native tool calls arrive in pieces: a name, then the arguments a fragment at a time.
+    calls = {}
     # Finish before the parent's hard deadline so a long draft is returned, not lost.
     deadline = time.monotonic() + params['timeout'] * .95
     try:
@@ -32,17 +34,26 @@ def read_stream(response, params):
                 content.append(text)
                 reasoning.append(thought)
                 size += len(text) + len(thought)
+                for call in delta.get('tool_calls') or []:
+                    slot = calls.setdefault(call.get('index') or 0, {'id': None, 'type': 'function', 'function': {'name': '', 'arguments': ''}})
+                    function = call.get('function') or {}
+                    slot['id'] = slot['id'] or call.get('id')
+                    slot['function']['name'] = slot['function']['name'] or function.get('name') or ''
+                    slot['function']['arguments'] += function.get('arguments') or ''
+                    size += len(function.get('arguments') or '')
                 finish_reason = choice.get('finish_reason') or finish_reason
             if size > params['max_bytes']:
                 raise OverflowError
             if time.monotonic() > deadline:
                 break
     except (http.client.HTTPException, OSError, ValueError):
-        if not any(content):
+        if not any(content) and not calls:
             raise
+    message = {'role': 'assistant', 'content': ''.join(content), 'reasoning_content': ''.join(reasoning)}
+    if calls:
+        message['tool_calls'] = [calls[index] for index in sorted(calls)]
     # A stream that ended without a finish reason was cut off.
-    return {'choices': [{'message': {'role': 'assistant', 'content': ''.join(content), 'reasoning_content': ''.join(reasoning)},
-                         'finish_reason': finish_reason or 'interrupted'}], 'usage': usage}
+    return {'choices': [{'message': message, 'finish_reason': finish_reason or 'interrupted'}], 'usage': usage}
 
 
 def main():
