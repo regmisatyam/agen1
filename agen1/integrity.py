@@ -58,6 +58,8 @@ AUDITOR = """You review the code of a research experiment written by an AI engin
 - data leakage: test data used for training, tuning, early stopping, normalization statistics, or feature selection; the same items in training and test sets;
 - hard-coded or cached results: metric values written as constants, results read from a saved file instead of computed, outputs that do not depend on the system under test, or a "random" baseline seeded to lose;
 - a benchmark that does not measure what the hypothesis states: the wrong metric, split, or task, or a proxy presented as the real thing; a name or claim that states a scale (500k tokens, a 70B model) at which the code does not run;
+- a comparison other than the registered one: a condition of the hypothesis that never runs, another system in its place, or an average over systems that behave differently reported as one of them. The verdict is then about something else: critical, never minor;
+- a manipulation that does nothing: the code changes a setting, but a library, a normalizer, a cache, or a later step undoes it, or almost no input is affected;
 - an unfair baseline: less tuning, data, compute, or time than the method, a weakened implementation, or different seeds or conditions;
 - statistics: one seed or trial treated as a distribution, the same seed reused across trials, a test that does not fit the data (unpaired for paired measurements), confidence intervals or p-values computed wrongly, runs dropped or cherry-picked. `import paperstats as ps` is the lab's own tested toolkit (not shown): judge how it is called, above all whether paired=True and pairs(by=...) name measurements that really belong together, not its inside;
 - an answer at the end of the range tested: a crossover, optimum, or threshold equal to the smallest or largest value swept, or the end of the range returned when the point was never reached, presented as if it were the true value;
@@ -324,8 +326,8 @@ BOUND = re.compile(r"(?i)\bat (or )?(most|least|below|above|under|before|beyond)
                    r"[<>]=|\b(upper|lower) bound\b|\b(not|never) (reached|crossed|observed|overtak\w+)\b|\b(smallest|largest|lowest|highest|end)\b[^.]{0,40}\b(tested|swept|range|tried)\b")
 
 
-def result_tables(project):
-    """(relative path, header, rows) of every table the experiments saved under results/."""
+def result_tables(project, least=FLAT_ROWS):
+    """(relative path, header, rows) of every table under results/ with at least this many rows."""
     import csv
     root = Path(project) / RESULTS
     for directory, dirs, names in os.walk(root):
@@ -338,7 +340,7 @@ def result_tables(project):
                 rows = list(csv.reader(text_of(path).splitlines()[:20001], dialect="excel-tab" if path.suffix.lower() == ".tsv" else "excel"))
             except csv.Error:
                 continue
-            if len(rows) > FLAT_ROWS:
+            if len(rows) > least:
                 yield str(path.relative_to(project)), rows[0], [r for r in rows[1:] if len(r) == len(rows[0])]
 
 
@@ -510,8 +512,10 @@ def check_text(check):
     """A short label for the paper's results table."""
     if not check:
         return "not checked"
+    doubts = ([f"registered conditions not run: {', '.join(check['not_run'])}"] if check.get("not_run") else []) + (
+        ["questioned by the results review"] if check.get("questioned") else [])
     if not check.get("checked"):
-        return "no registered criterion measured"
+        return "; ".join(["no registered criterion measured"] + doubts)
     parts = ["registered criteria met" if check.get("met") else "registered criteria not met"]
     if check.get("unmeasured"):
         parts[0] += f" ({len(check['unmeasured'])} not measured)"
@@ -519,7 +523,7 @@ def check_text(check):
         parts.append(f"{sig['significant_after_holm']}/{sig['p_values']} p < {sig['alpha']:g} (Holm)")
     if check.get("amended"):
         parts.append("criterion amended after registration, so exploratory")
-    return "; ".join(parts)
+    return "; ".join(parts + doubts)
 
 
 # --- Reproduction -----------------------------------------------------------------------------

@@ -14,6 +14,9 @@ agen1 is an autonomous research lab that runs on your own model. Give it a quest
 ## Research integrity built in
 - **Pre-registration.** Each hypothesis's metric and target are fixed before any result exists, and later changes are reported as deviations.
 - **Criteria that can fail.** Each target must tell the value expected if the hypothesis is true from the one expected if it is false. This is checked before anything runs.
+- **The registered experiment, not a similar one.** Each hypothesis names the conditions it compares. A verdict is refused until every one of them is in the saved results.
+- **A skeptic.** It looks for designs that cannot answer their question before they run, and reopens verdicts that the measurements do not support.
+- **Why, not only whether.** With time left, agen1 registers and runs follow-up hypotheses that explain its first results.
 - **Measured numbers only.** Every number in a recorded result must match a value a program produced (benchmark runs, process logs, `results/` files), and keeps where it was found. Numbers typed into shell commands, code, or files don't count. A "supported" verdict is refused when the registered criterion isn't met.
 - **Statistics that are tested.** Every project gets `paperstats.py`: paired and unpaired tests, confidence intervals, effect sizes, corrections for several tests, fits, and crossovers. It raises an error rather than return a number the data cannot support.
 - **Bounds are called bounds.** When the best or crossing point lies at the end of the tested range, the engineer is asked to widen it, or the paper must say "at or below 64, the smallest size tested".

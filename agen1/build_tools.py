@@ -2,7 +2,7 @@
 figures, and tables. Shell commands run with the OS user's full permissions."""
 from .build_shared import *  # noqa: F401,F403
 from . import criteria
-from .build_shared import (asyncio, csv, io, json, os, Path, re, shutil, time, integrity, refine, number, history,
+from .build_shared import (asyncio, csv, io, json, os, Path, re, shutil, time, integrity, refine, skeptic, number, history,
                            Benchmarks, Processes, command_env, machine_summary, run_command, atomic_json)
 
 
@@ -86,6 +86,24 @@ class BuildTools:
     def doubted(self):
         """Hypotheses whose result was questioned and not recorded again since."""
         return [hid for hid, count in self.questioned.items() if sum(r.get("hypothesis") == hid for r in self.results) <= count]
+
+    def labels(self):
+        """What the saved results are labelled with, leaving out what an engineer typed (see skeptic.labels)."""
+        def typed(path):
+            try:
+                return self.authored.get(self.rel(Path(path))) == Path(path).stat().st_mtime_ns
+            except OSError:
+                return False
+        runs = {r["name"]: r for r in history(self.config.run_dir) if r.get("value") is not None and r.get("cause") != "stand_in"}
+        return skeptic.labels(self.project, runs.values(), typed, [h.get("metric") for h in self.hypotheses])
+
+    def missing_conditions(self):
+        """{hypothesis: its registered conditions that nothing saved so far measures}."""
+        if not any(h.get("conditions") for h in self.hypotheses) or not (found := self.labels()):
+            return {}
+        said = {hid: {c["condition"]: c["label"] for c in r.get("conditions") or [] if c["label"]} for hid, r in self.latest_results().items()}
+        return {h["id"]: missing for h in self.hypotheses
+                if (missing := [c for c in skeptic.not_run(skeptic.measured_conditions(h, found)) if c not in said.get(h["id"], {})])}
 
     def unsettled(self):
         """Hypotheses that still need a result: untested, or questioned by a review."""
@@ -291,7 +309,7 @@ class BuildTools:
         return {"amended": new["id"], "revision": new["revision"], "criterion": {k: new[k] for k in ("metric", "goal", "target")}, "progress": True,
                 "message": f"Update the goal and target of its benchmark in benchmarks.json to match, run the experiment again, and record a new result for {new['id']}."}
 
-    async def record_result(self, hypothesis, verdict, summary, metrics=None):
+    async def record_result(self, hypothesis, verdict, summary, metrics=None, conditions=None):
         by_id = {h["id"].lower(): h for h in self.hypotheses}
         chosen = by_id.get(str(hypothesis).strip().lower())
         if chosen is None:
@@ -333,11 +351,25 @@ class BuildTools:
             raise ValueError(f"{chosen['id']} cannot be recorded as supported: {'; '.join(check['problems'])}. These criteria were registered before "
                              "the results (preregistration.json) and changing them now does not count. Record refuted or inconclusive with what "
                              "the measurements show, or improve the system, re-run the experiment and benchmarks, and record again.")
+        # A verdict is about the registered comparison, so every condition it names must have been measured.
+        ran = skeptic.measured_conditions(chosen, await asyncio.to_thread(self.labels), conditions) if chosen.get("conditions") else []
+        missing = skeptic.not_run(ran)
+        if missing and verdict != "inconclusive":
+            raise ValueError(f"{chosen['id']} cannot be recorded as {verdict}: it was registered to compare {', '.join(chosen['conditions'])}, and nothing saved under results/ "
+                             f"measures {', '.join(missing)}. What ran instead tests another statement. Run {'it' if len(missing) == 1 else 'them'} on the same data with the same "
+                             "analysis, save the raw rows with a column that names the condition, and record again. If it did run and was saved under another label, pass "
+                             f"conditions, e.g. {json.dumps({missing[0]: 'the label in the file'})}; never give a substitute's label. If it cannot run here, record inconclusive "
+                             "and say why.")
+        own = next((c["value"] for c in check["criteria"] if c["criterion"].startswith(f"{chosen['id']}'s own target")), metrics.get(chosen.get("metric")))
+        surprise = criteria.surprise(chosen, own)
+        idle = [skeptic.inert_line(i) for i in await asyncio.to_thread(skeptic.inert, self.project) if skeptic.concerns(i, chosen)]
         record = {"hypothesis": chosen["id"], "revision": chosen.get("revision", 1), "statement": chosen["statement"], "verdict": verdict,
                   "summary": integrity.mark_unverified(summary, unverified), "metrics": metrics, "provenance": provenance, "time": now(), "check": check,
                   # The benchmark standings at this moment, so the claim can be checked against measurements.
                   "benchmarks": self.benchmarks.summary()} | ({"unverified": unverified} if unverified else {}) | ({"flat_outcomes": flat} if flat else {}) \
-                 | ({"edges": edges} if edges else {})
+                 | ({"edges": edges} if edges else {}) | ({"conditions": ran} if ran else {}) | ({"surprise": surprise} if surprise else {})
+        if chosen.get("conditions"):
+            self.benchmarks.registry.record_conditions(chosen, chosen["conditions"], missing)
         self.journal.event("builder", "result", f"{chosen['id']} {verdict}: {record['summary'][:300]}", result=record)
         self.results.append(record)
         atomic_json(self.results_path, self.results)
@@ -356,6 +388,9 @@ class BuildTools:
                                   "Record again with the numbers as the outputs give them."} if unverified else {})
                 | ({"warning": "An outcome of this result never varies: " + "; ".join(integrity.flat_line(i) for i in flat[:4])
                                + ". A comparison on it tests nothing; the paper will say so."} if flat else {})
+                | ({"surprise": f"{surprise}. Before you finish, check the computation on one item by hand and look at each condition on its own. Then say in your report what "
+                                 "explains it, and which small experiment would show that."} if surprise else {})
+                | ({"inert": "; ".join(idle[:3]) + ". Say so in the summary: the result shows that the manipulation did nothing here, not that the idea is wrong."} if idle else {})
                 | ({"bound": "The paper will report this as a bound, not a value: " + "; ".join(integrity.edge_line(i) for i in edges[:4])} if edges else {}))
 
     def setup_text(self):

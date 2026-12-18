@@ -78,6 +78,8 @@ def add_run_options(run):
                           'for example after the model server failed while the paper was written. The earlier paper is kept beside it')
     run.add_argument('--hypothesis', dest='hypotheses', action='append', default=[], help='Your own hypothesis to build and test; repeat for several. Otherwise the model proposes them')
     run.add_argument('--max-hypotheses', type=int, default=3, help='Most hypotheses the model may propose (default: 3)')
+    run.add_argument('--follow-ups', type=int, default=3,
+                     help='Rounds of up to two follow-up hypotheses that explain the first results, while build time is left (default: 3; 0 for none)')
     run.add_argument('--command-timeout', type=float, default=900, help='Longest single build shell command in seconds; background processes are unlimited (default: 900)')
     run.add_argument('--bench-interval', type=float, default=300, help='Seconds between automatic benchmark runs while the builder works (default: 300)')
     run.add_argument('--proposal', type=Path, action='append', default=[], help='Research proposal file; repeat for multiple proposals')

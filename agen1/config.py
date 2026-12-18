@@ -114,6 +114,8 @@ class Config:
     research_time: str = "40%"
     hypotheses: list[str] = field(default_factory=list)
     max_hypotheses: int = 3
+    # Rounds of follow-up hypotheses, up to two each, that explain the first results while build time is left.
+    follow_ups: int = 3
     # Longest single builder shell command; background processes have no limit.
     command_timeout: float = 900
     # How often the engine re-runs benchmarks on a snapshot while the builder works.
@@ -181,6 +183,8 @@ class Config:
                 raise ValueError(f"{name} must be finite and positive")
         if not 1 <= self.max_hypotheses <= 10:
             raise ValueError("max_hypotheses must be between 1 and 10")
+        if not 0 <= self.follow_ups <= 20:
+            raise ValueError("follow_ups must be between 0 and 20")
         if len(self.hypotheses) > 10 or not all(h.strip() for h in self.hypotheses):
             raise ValueError("Give at most 10 non-empty --hypothesis statements")
         if self.memory not in ("auto", "local", "cloud", "off"):

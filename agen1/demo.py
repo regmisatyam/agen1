@@ -15,7 +15,7 @@ def scientist(prompt):
         'rationale': 'Synthetic demonstration rationale' + (f' [{sid.group(1)}]' if sid else ''),
         'citations': [sid.group(1)] if sid else [],
         'experiment': 'Time 2000 membership queries over 5000 synthetic integers with binary search and with a linear scan.',
-        'baseline': 'linear scan', 'metric': 'speedup', 'if_true': 50, 'if_false': 1, 'goal': 'max', 'target': 2}]})
+        'baseline': 'linear scan', 'conditions': ['binary search', 'linear scan'], 'formula': 'time(linear scan) / time(binary search)', 'metric': 'speedup', 'if_true': 50, 'if_false': 1, 'goal': 'max', 'target': 2}]})
 
 
 # A tiny, deterministic engineering session: real files, a real benchmark, a measured result.
@@ -55,7 +55,8 @@ fast = [q in fast_set for q in queries]
 middle = time.perf_counter()
 slow = [linear_contains(items, q) for q in queries]
 end = time.perf_counter()
-print(json.dumps({"speedup": round((end - middle) / max(middle - start, 1e-9), 2), "correct": float(fast == slow)}))
+print(json.dumps({"speedup": round((end - middle) / max(middle - start, 1e-9), 2), "correct": float(fast == slow),
+                  "binary_search_ms": round((middle - start) * 1000, 3), "linear_scan_ms": round((end - middle) * 1000, 3)}))
 """
 MANIFEST = {'benchmarks': [{'name': 'speedup', 'command': 'python3 bench/speed.py', 'metric': 'speedup', 'goal': 'max',
                             'target': 2, 'hypothesis': 'H1', 'timeout': 60}]}
@@ -98,6 +99,8 @@ class DemoHTTP:
         if url.endswith('/chat/completions'):
             messages = kwargs['body']['messages']
             system = messages[0]['content']
+            if 'Your first hypotheses have been tested' in system:
+                return reply(json.dumps({'hypotheses': [], 'enough': 'DEMO: the measured speedup answers the question.'}))
             if 'You turn research findings into testable hypotheses' in system:
                 return reply(scientist(messages[1]['content']))
             if 'You are an engineer in an autonomous research lab' in system:
@@ -115,6 +118,8 @@ class DemoHTTP:
             if 'You are the editor of a research paper' in system:
                 planned = json.loads(re.search(r'\{"topic".*', messages[1]['content'], re.S)[0])['planned_sections']
                 return reply(json.dumps({'sections': planned, 'leave_out': [], 'charts': []}))
+            if 'You are the skeptic of a research lab' in system:
+                return reply(json.dumps({'problems': [], 'findings': []}))
             if 'You review the code of a research experiment' in system:
                 return reply(json.dumps({'issues': []}))
             if "You review a research team's progress" in system:

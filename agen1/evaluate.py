@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from . import integrity, standing
+from . import integrity, skeptic, standing
 from .benchmarks import WORKING, history, load_manifest, number, stand_in
 from .storage import atomic_json
 
@@ -106,6 +106,12 @@ def health(run_dir):
     add("every hypothesis has a benchmark", all(h["id"].upper() in linked for h in hypotheses), ", ".join(h["id"] for h in hypotheses if h["id"].upper() not in linked))
     wrong = [r["hypothesis"] for r in latest.values() if r.get("verdict") == "supported" and (r.get("check") or {}).get("met") is False]
     add("no verdict against its own criterion", not wrong if latest else None, ", ".join(wrong))
+    ran = {hid: r["conditions"] for hid, r in latest.items() if r.get("conditions")}
+    skipped = [f"{hid}: {', '.join(names)}" for hid, rows in ran.items() if (names := skeptic.not_run(rows))]
+    add("every registered condition was run", not skipped if ran else None, "; ".join(skipped)[:200])
+    doubts = ((read(run_dir, "build.json") or {}).get("integrity") or {}).get("results_review")
+    open_doubts = [f for f in skeptic.serious(doubts) if not f.get("recorded_again")]
+    add("no open objection to a verdict", not open_doubts if doubts else None, "; ".join(f"{f['hypothesis']}: {f['problem'][:110]}" for f in open_doubts[:2]))
     odd = [text for r in latest.values() for text in integrity.impossible(r.get("metrics") or {})]
     add("no impossible values", not odd if latest else None, "; ".join(odd)[:200])
     ends = [item for r in latest.values() if not integrity.BOUND.search(r.get("summary") or "") for item in integrity.edge_answers(run_dir / "project", r.get("metrics") or {})]

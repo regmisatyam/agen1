@@ -15,8 +15,9 @@ from .storage import atomic_json
 
 FILE = "preregistration.json"
 HYPOTHESIS_FIELDS = ("statement", "metric", "goal", "target", "baseline", "experiment", "analysis")
-# The values the metric was expected to have, which show that the criterion tests the statement.
-EXPECTED_FIELDS = ("if_true", "if_false")
+# The values the metric was expected to have, which show that the criterion tests the statement, the conditions
+# the verdict depends on, and how the metric follows from them.
+EXPECTED_FIELDS = ("if_true", "if_false", "conditions", "formula", "follows")
 CRITERION_FIELDS = ("metric", "goal", "target", "hypothesis")
 
 
@@ -94,6 +95,17 @@ class Registry:
         data["deviations"].append({"time": now(), "hypothesis": new["id"], "benchmark": f"hypothesis {new['id']}", "field": "criterion", "registered": text(old), "now": text(new),
                                    "direction": "amended", "after_measurement": measured, "reason": new["amended"]["reason"]})
         self.save(data)
+
+    def record_conditions(self, hypothesis, registered, missing):
+        """Registered conditions that never ran are a deviation, for as long as the hypothesis's latest result lacks them."""
+        data, hid, revision = self.load(), hypothesis["id"], hypothesis.get("revision", 1)
+        mine = lambda d: d.get("field") == "conditions" and d.get("hypothesis") == hid and d.get("revision", 1) == revision
+        kept = [d for d in data["deviations"] if not mine(d)]
+        if missing:
+            kept.append({"time": now(), "hypothesis": hid, "revision": revision, "benchmark": f"hypothesis {hid}", "field": "conditions", "registered": ", ".join(registered),
+                         "now": ", ".join(c for c in registered if c not in missing) or "none of them", "direction": "dropped", "not_run": missing})
+        if kept != data["deviations"]:
+            self.save({**data, "deviations": kept})
 
     @staticmethod
     def criterion_of(data, hypothesis):

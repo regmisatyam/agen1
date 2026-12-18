@@ -72,6 +72,23 @@ def suspicious(h):
     return ""
 
 
+def surprise(h, value):
+    """What is remarkable about a measured value, given what was expected, or "". In the December 18 run a
+    gap expected to be 2 if the statement is true and 0.3 if it is false came out at -0.85: not a missed
+    target but the opposite effect, and nobody asked why."""
+    if_true, if_false = h.get("if_true"), h.get("if_false")
+    if not all(map(number, (value, if_true, if_false))) or if_true == if_false:
+        return ""
+    # 1 is the value expected if the statement is true, 0 the value if it is false.
+    place = (value - if_false) / (if_true - if_false)
+    expected = f"{if_true:g} was expected if the statement is true and {if_false:g} if it is false"
+    if place <= -.5:
+        return f"{h.get('metric')} = {value:.4g} runs opposite to the prediction: {expected}"
+    if place >= 4:
+        return f"{h.get('metric')} = {value:.4g} is far beyond the prediction: {expected}"
+    return ""
+
+
 def review(hypotheses):
     """The problems to put to the scientist before the criteria are registered."""
     return [text for h in hypotheses for text in (problem(h) or suspicious(h),) if text]

@@ -23,7 +23,8 @@ from .storage import atomic_json
 FEEDBACK = "feedback.json"
 # What an iteration leaves behind, copied to iterations/<n>/ before the next one starts.
 ARCHIVED = ("paper.md", "paper.html", "plan.json", "hypotheses.json", "results.json", "build.json", "summary.json",
-            "verification.json", "figures.json", "BENCHMARKS.md", "preregistration.json", "reproduction.json", "code_review.json")
+            "verification.json", "figures.json", "BENCHMARKS.md", "preregistration.json", "reproduction.json", "code_review.json",
+            "results_review.json")
 # Sections of a paper that say what is still open.
 OPEN_SECTIONS = re.compile(r"conclusion|future|limitation|threat|open problem|discussion", re.I)
 SUCCESS = ("pass", "measured")
@@ -195,10 +196,16 @@ def outcomes(run_dir):
         if issue.get("severity") in ("critical", "major"):
             unsuccessful.append(f"Code review ({issue['severity']}) of {issue.get('file')}: {str(issue.get('problem'))[:300]}")
     for deviation in (read_json(run / "preregistration.json", {}) or {}).get("deviations") or []:
+        if deviation.get("not_run"):
+            unsuccessful.append(f"{deviation.get('hypothesis')} was registered to compare {deviation.get('registered')}, but {', '.join(deviation['not_run'])} never ran")
         # An amendment corrects a criterion that could not test its statement, and is reported as such.
-        if deviation.get("direction") not in ("stricter", "amended"):
+        elif deviation.get("direction") not in ("stricter", "amended"):
             unsuccessful.append(f"Benchmark {deviation.get('benchmark')}'s {deviation.get('field')} was changed from {deviation.get('registered')} to "
                                 f"{deviation.get('now')} after its first result, a deviation from the pre-registration")
+    for finding in ((build.get("integrity") or {}).get("results_review") or {}).get("findings") or []:
+        if finding.get("severity") in ("critical", "major") and not finding.get("recorded_again"):
+            unsuccessful.append(f"The results review does not accept {finding.get('hypothesis')}'s verdict: {str(finding.get('problem'))[:400]}"
+                                + (f" What would settle it: {str(finding['experiment'])[:400]}" if finding.get("experiment") else ""))
     for issue in (verification.get("issues") or [])[:8]:
         unsuccessful.append(f"Fact-check: the claim \"{str(issue.get('claim'))[:240]}\" was {issue.get('verdict')}: {str(issue.get('problem'))[:240]}")
     failed = [f"{t.get('title', '')[:100]}: {str(t.get('report', ''))[:400]}" for t in build.get("tasks") or [] if t.get("outcome") == "failed"][-6:]

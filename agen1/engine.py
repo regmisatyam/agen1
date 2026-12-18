@@ -1053,6 +1053,9 @@ class Engine(PaperWriter):
                         "checks": {hid: check_text(c) for hid, c in (integrity.get("checks") or {}).items()},
                         "reproduced": (f"{reproduction['reproduced']}/{reproduction['total']}" + (" before the last repair" if reproduction.get("before_repair") else "")
                                        if reproduction.get("total") else "not run"),
+                        "results_review": ({s: sum(f["severity"] == s for f in doubts["findings"]) for s in ("critical", "major", "minor")}
+                                           if (doubts := integrity.get("results_review")) else "not run"),
+                        "conditions_not_run": [f"{d['hypothesis']}: {c}" for d in (integrity.get("preregistration") or {}).get("deviations", []) for c in d.get("not_run", [])],
                         "code_issues": {s: sum(i["severity"] == s for i in review.get("issues", [])) for s in ("critical", "major", "minor")} if review else "not run"}
             if self.config.write_only:
                 # The run's own time, rounds, and workers stay; only the paper is new.
