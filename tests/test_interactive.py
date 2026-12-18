@@ -48,7 +48,7 @@ class InteractiveTests(unittest.TestCase):
             with patch.object(Session, 'check_server', return_value=True):
                 session.handle(line)
         saved = json.loads(self.settings.read_text())
-        self.assertEqual(saved, {'hours': 2, 'research_time': '25%', 'no_reasoning': True, 'build': False, 'model': 'llm1',
+        self.assertEqual(saved, {'hours': 2, 'research_time': '25%', 'no_reasoning': True, 'build': False, 'must_build': False, 'model': 'llm1',
                                  'base_url': 'http://llm.invalid/v1', 'request_timeout': 180.0, 'access': 'restricted'})
         self.assertIn('restricted access', session.plan_line())
         self.assertNotIn('allow_shell', session.actions, 'older spellings are not settings')

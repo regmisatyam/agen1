@@ -184,7 +184,7 @@ class TimeSplitTests(unittest.TestCase):
             self.assertEqual((config.allow_shell, config.full_access), (True, True))
             config = run_config(vars(parser().parse_args(['run', 'topic', '--access', 'restricted', '--run-dir', str(Path(temp) / 'r')])))
             self.assertEqual((config.allow_shell, config.full_access), (False, False))
-        self.assertEqual((args.research_time, args.memory, args.max_hypotheses), ('40%', 'auto', 3))
+        self.assertEqual((args.research_time, args.memory, args.max_hypotheses), ('auto', 'auto', 3))
         self.assertFalse(parser().parse_args(['run', 'topic', '--research-only']).build)
         self.assertEqual(parser().parse_args(['run', 't', '--hypothesis', 'a', '--hypothesis', 'b']).hypotheses, ['a', 'b'])
 
@@ -471,6 +471,8 @@ class BuildPhaseTests(Fixture):
         fallback = engine.fallback_paper()
         self.assertIn('## Hypotheses', fallback)
         finished, _ = engine.finish_paper(fallback, *engine.paper_artifacts()[1:])
+        colons, _ = engine.finish_paper('# T\n\n## Abstract:\nShort.\n\n## I. Introduction: \nWhy: because.', *engine.paper_artifacts()[1:])
+        self.assertIn('## Abstract\nShort.\n\n## I. Introduction\nWhy: because.', colons)
         self.assertIn('| speedup | H1 | pass |', finished)
         # A paper: numbered citations, IEEE references, figures and tables in place, an appendix, and HTML.
         self.assertNotRegex(paper.split('## References')[0], r'\[S[0-9a-f]{10}\]')
@@ -681,10 +683,10 @@ class BuildPhaseTests(Fixture):
         records = [json.loads(l) for l in (self.directory / 'benchmarks' / 'history.jsonl').read_text().splitlines()]
         auto = [r for r in records if r['trigger'] == 'auto']
         self.assertTrue(auto)
-        self.assertEqual(auto[0]['status'], 'pass')
+        self.assertEqual(auto[0]['status'], 'measured')
         if GIT:
             log = subprocess.run(['git', '-C', str(self.directory / 'project'), 'log', '--format=%s'], capture_output=True, text=True).stdout
-            self.assertIn('benchmarks: ok: pass 1', log)
+            self.assertIn('benchmarks: ok: measured 1', log)
 
     async def test_status_stays_live_during_the_build(self):
         seen = []
@@ -751,6 +753,152 @@ class BuildPhaseTests(Fixture):
 
 LITELLM_LIMIT = ("HTTP 400 from 172.0.0.1: {\"error\":{\"message\":\"litellm.BadRequestError: OpenAIException - max_tokens=1000000000 cannot be "
                  "greater than max_model_len=max_total_tokens=200000. Please request fewer output tokens.\"}}")
+
+
+class WriteAgainTests(Fixture):
+    async def test_the_paper_is_written_again_from_what_the_run_saved(self):
+        await self.engine(DemoBuilder()).run()
+        first = json.loads((self.directory / 'summary.json').read_text())
+        # As if the model server had gone away at the end: only the list of evidence is left.
+        (self.directory / 'paper.md').write_text('# only evidence')
+        (self.directory / 'summary.json').write_text(json.dumps({**first, 'model_synthesis': False, 'elapsed_seconds': 5000}))
+        http = DemoBuilder()
+        summary = await self.engine(http, notes=False, write_only=True, decide=True).run()
+        paper = (self.directory / 'paper.md').read_text()
+        self.assertIn('Results (synthetic demo)', paper)
+        self.assertIn('**Table I.**', paper, 'the measured results are in it')
+        self.assertFalse({'planner', 'builder', 'lead', 'scientist'} & http.prompts.keys(), 'nothing is planned or built')
+        self.assertFalse([e for e in self.events() if e['agent'].startswith('researcher')], 'nothing is researched')
+        self.assertEqual([p.read_text() for p in self.directory.glob('paper.before-*.md')], ['# only evidence'])
+        self.assertEqual((summary['model_synthesis'], summary['elapsed_seconds'], summary['build']['results']), (True, 5000, {'H1': 'supported'}))
+        self.assertIn('written_again', json.loads((self.directory / 'summary.json').read_text()))
+
+    async def test_a_run_stopped_while_building_still_gets_its_results_into_the_paper(self):
+        await self.engine(DemoBuilder()).run()
+        (self.directory / 'build.json').unlink()
+        summary = await self.engine(DemoBuilder(), notes=False, write_only=True).run()
+        self.assertEqual(summary['build']['results'], {'H1': 'supported'})
+
+    def test_the_option_needs_a_run_with_findings(self):
+        for argv in (['run', 'topic', '--write-only', '--run-dir', self.temp.name], ['run', '--write-only']):
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(main(argv), 1)
+            self.assertIn('--write-only needs --run-dir', err.getvalue())
+
+
+class RecordingTimeTests(Fixture):
+    """In two live runs of 12 minutes one task used up the build, and nothing it had measured was recorded."""
+    TASK = {'id': 1, 'title': 'Run it', 'instructions': 'Run the experiment', 'hypothesis': 'H1', 'kind': 'experiment', 'done_when': []}
+
+    def phase(self, http, settled=False):
+        engine = self.engine(http, seconds=3600)
+        engine.phase_deadline = time.monotonic() + 400
+        phase = BuildPhase(engine)
+        phase.build_seconds = 400
+        phase.tools.hypotheses[:] = [{'id': 'H1', 'statement': 'Faster', 'metric': 'speedup', 'goal': 'max', 'target': 2}]
+        if settled:
+            phase.tools.results.append({'hypothesis': 'H1', 'verdict': 'supported', 'summary': '', 'metrics': {}})
+        return engine, phase
+
+    async def test_an_engineer_whose_time_is_up_records_what_was_measured(self):
+        seen = []
+
+        def use_up_the_time(messages):
+            seen.append(engine.remaining())
+            engine.phase_deadline = time.monotonic()
+            return {'tool': 'shell', 'args': {'command': 'echo never'}}
+
+        def record(messages):
+            seen.append(engine.remaining())
+            self.assertIn('H1 has no recorded result', messages[-1]['content'] + messages[-2]['content'])
+            return {'tool': 'record_result', 'args': {'hypothesis': 'H1', 'verdict': 'inconclusive', 'summary': 'The sweep was stopped before it finished.'}}
+
+        engine, phase = self.phase(Scripted([use_up_the_time, record]))
+        end = engine.phase_deadline
+        await phase.run_task(self.TASK)
+        self.assertEqual([r['verdict'] for r in phase.tools.results], ['inconclusive'])
+        self.assertAlmostEqual(seen[0], 300, delta=5)
+        self.assertAlmostEqual(seen[1], 400, delta=5)
+        self.assertEqual(engine.phase_deadline, end)
+
+    async def test_the_time_is_given_back_once_everything_is_recorded(self):
+        seen = []
+        look = lambda action: lambda messages: seen.append(engine.remaining()) or action
+        engine, phase = self.phase(Scripted([look({'tool': 'record_result', 'args': {'hypothesis': 'H1', 'verdict': 'inconclusive', 'summary': 'Too little was measured to say.'}}),
+                                             look({'tool': 'finish', 'args': {'reason': 'done'}})]))
+        report = await phase.run_task(self.TASK)
+        self.assertAlmostEqual(seen[0], 300, delta=5)
+        self.assertAlmostEqual(seen[1], 400, delta=5)
+        self.assertEqual(report['outcome'], 'done')
+
+    async def test_no_time_is_kept_back_once_everything_is_recorded(self):
+        seen = []
+        engine, phase = self.phase(Scripted([lambda m: seen.append(engine.remaining()) or {'tool': 'finish', 'args': {'reason': 'done'}}]), settled=True)
+        await phase.run_task(self.TASK)
+        self.assertAlmostEqual(seen[0], 400, delta=5)
+
+    def test_a_short_build_also_gets_a_recording_step(self):
+        engine, phase = self.phase(Scripted())
+        phase.record_before_the_end()
+        self.assertEqual(phase.workplan.steps, [])
+        engine.phase_deadline = time.monotonic() + 100
+        phase.record_before_the_end()
+        self.assertEqual([s['title'] for s in phase.workplan.steps], ['Record what was measured'])
+
+
+class LastRepairTests(Fixture):
+    async def phase(self, seconds, issues):
+        engine = self.engine(DemoBuilder(), seconds=seconds)
+        engine.phase_deadline = engine.build_deadline
+        phase = BuildPhase(engine)
+        phase.build_seconds = seconds * .1
+        phase.code_review = {'issues': issues, 'files': []}
+        phase.tasks = []
+
+        async def run_task(task):
+            phase.tasks.append((task, engine.remaining()))
+            (phase.tools.project / 'fixed.py').write_text('x = 1\n')
+        phase.run_task = run_task
+        return engine, phase
+
+    MAJOR = [{'severity': 'major', 'file': 'a.py', 'line': 'p = ttest(a, b)', 'problem': 'The p-value treats repeats as samples.', 'fix': 'Pair by seed.', 'hypothesis': 'H1'}]
+
+    async def test_time_left_after_the_last_checks_goes_to_what_they_found(self):
+        engine, phase = await self.phase(600, self.MAJOR)
+        self.assertTrue(await phase.last_repair(engine.build_deadline))
+        (task, left), = phase.tasks
+        self.assertIn('treats repeats as samples', task['instructions'])
+        self.assertLess(left, engine.remaining() - 30, 'time stays for the benchmarks after it')
+        self.assertEqual(engine.phase_deadline, engine.build_deadline)
+
+    async def test_a_failed_clean_copy_is_not_forgotten_when_no_time_is_left_to_repeat_it(self):
+        """In a live run a benchmark gave 0.010 and then 0.032 against a target of 0.02; after the repair the paper said "not run"."""
+        from agen1 import evaluate, integrity
+        engine, phase = await self.phase(600, [])
+        row = {'name': 'bias', 'original': .01026, 'reproduced': .03174, 'values': [.03174, .01853], 'verdict': 'not reproduced'}
+        phase.reproduction = {'seed': '1', 'seeds': ['1', '2'], 'copy': 'the committed code', 'benchmarks': [row], 'reproduced': 0, 'total': 1}
+        phase.keep_earlier_reproduction()
+        saved = json.loads((engine.config.run_dir / 'reproduction.json').read_text())
+        self.assertTrue(saved['before_repair'])
+        text = integrity.reproduction_text(saved)
+        self.assertIn('0 of 1 benchmarks reproduced', text)
+        self.assertIn('the repaired code was not run again', text)
+
+        def check():
+            return next(passed for name, passed, _ in evaluate.health(engine.config.run_dir) if name == 'benchmarks reproduce in a clean copy')
+        for name, text in (('paper.md', '# Paper\n'), ('build.json', '{"results": []}'), ('hypotheses.json', '{"hypotheses": [{"id": "H1", "statement": "Unbiased"}]}')):
+            (engine.config.run_dir / name).write_text(text)
+        self.assertIs(check(), False)
+        # Agreement before the repair says nothing for the repaired code.
+        (engine.config.run_dir / 'reproduction.json').write_text(json.dumps({**saved, 'reproduced': 1}))
+        self.assertIsNone(check())
+        self.assertNotIn('repaired', integrity.reproduction_text({**saved, 'before_repair': False}))
+
+    async def test_no_repair_without_a_problem_or_without_time(self):
+        for seconds, issues in ((600, []), (600, [{**self.MAJOR[0], 'severity': 'minor'}]), (60, self.MAJOR)):
+            engine, phase = await self.phase(seconds, issues)
+            self.assertFalse(await phase.last_repair(engine.build_deadline))
+            self.assertEqual(phase.tasks, [])
 
 
 class ContextWindowTests(Fixture):

@@ -23,3 +23,41 @@ jobs:
       - name: Offline demo end to end
         run: agen1 run "Can binary search speed up membership queries?" --demo --seconds 60 --run-dir runs/ci-demo
       - run: agen1 --version
+
+  # agen1's own browser and the sandbox for agents' commands, for real: their tests skip
+  # themselves where Electron or bubblewrap is missing, and AGEN1_TEST_ALL makes that a failure.
+  browser-and-sandbox:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      AGEN1_HOME: ${{ github.workspace }}/.agen1-home
+      AGEN1_TEST_ALL: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.AGEN1_HOME }}/browser/node_modules
+          key: electron-${{ matrix.os }}-${{ hashFiles('agen1/browser.py') }}
+      - name: Linux packages, and the user namespaces both sandboxes need
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq bubblewrap xvfb libnss3 libgtk-3-0t64 libasound2t64 libgbm1
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: pip install -e . pytest
+      - run: agen1 browser install
+      - name: Tests (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run --auto-servernum python -m pytest -q tests/test_browser.py tests/test_sandbox.py
+      - name: Tests (macOS)
+        if: runner.os == 'macOS'
+        run: python -m pytest -q tests/test_browser.py tests/test_sandbox.py

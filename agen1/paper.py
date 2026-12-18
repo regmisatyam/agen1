@@ -167,7 +167,9 @@ def references(order, sources):
 
 
 def figure_block(label, caption, file):
-    return f"![{label}. {caption}]({file})\n\n*{label}. {caption}*"
+    # Citations stay in the visible caption: brackets would end the image's alternative text early.
+    alt = " ".join(re.sub(r"\[[^\]]*\]", "", caption).split())
+    return f"![{label}. {alt}]({file})\n\n*{label}. {caption}*"
 
 
 def table_block(label, caption, table):
@@ -176,8 +178,9 @@ def table_block(label, caption, table):
 
 def place_artifacts(text, blocks, labels):
     """Put each figure or table where the writer wrote its marker on a line of its own. A marker
-    inside a sentence becomes the label ("Fig. 1"). Figures and tables the writer did not place go
-    before the Discussion (or at the end), so none is lost."""
+    inside a sentence becomes the label ("Fig. 1"), and its figure follows that paragraph unless it is
+    placed elsewhere. Figures and tables the writer never mentions go before the Discussion (or at
+    the end), so none is lost."""
     placed = set()
 
     def own_line(match):
@@ -187,7 +190,16 @@ def place_artifacts(text, blocks, labels):
             return blocks[aid]
         return ""
     text = re.sub(r"(?m)^[ \t]*\[\[([FT]\d+)\]\][ \t.]*$", own_line, text)
-    text = MARKER.sub(lambda match: labels.get(match[1], ""), text)
+    paragraphs = []
+    for paragraph in re.split(r"\n[ \t]*\n", text):
+        paragraphs.append(paragraph)
+        for aid in dict.fromkeys(match[1] for match in MARKER.finditer(paragraph)):
+            if aid in blocks and aid not in placed:
+                placed.add(aid)
+                paragraphs.append(blocks[aid])
+    text = MARKER.sub(lambda match: labels.get(match[1], ""), "\n\n".join(paragraphs))
+    # Writers add the label to the marker that becomes it: "[[F1]] Fig. 1 shows".
+    text = re.sub(r"\b((?:Fig\.|Table) [\dIVXLC]+)[ \t]+\1\b", r"\1", text)
     missing = [blocks[aid] for aid in blocks if aid not in placed]
     if missing:
         extra = "\n\n".join(missing)

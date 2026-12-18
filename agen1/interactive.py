@@ -14,6 +14,8 @@ import shutil
 import sys
 import time
 
+from .browser import INSTALL_HINT, MODES as BROWSER_MODES, electron_path
+from .sandbox import MODES as SANDBOX_MODES, unavailable as sandbox_unavailable
 from .cli import doctor, execute, run_config, run_parser
 from .config import parse_share
 from .dashboard import read_json, render
@@ -36,8 +38,8 @@ QUIT = object()
 HELP = [
     ("Before a run", None),
     ("/time [2h|90m|1.5h|2d]", "session length, including building and writing"),
-    ("/research [40%|45m]", "time for literature research; the rest builds and benchmarks code"),
-    ("/build [on|off]", "build, run, and benchmark code after research (off: literature paper only)"),
+    ("/research [auto|40%|45m]", "time for literature research; the rest builds and benchmarks code (auto: the study plan decides)"),
+    ("/build [auto|on|off]", "write and run code: auto lets agen1 decide from the question (off: literature paper only)"),
     ("/reasoning [on|off]", "let the model think before it answers (slower, more tokens)"),
     ("/model [id]", "list the server's models, or pick one"),
     ("/url [base-url]", "the OpenAI-compatible model server, e.g. http://host/v1"),
@@ -47,6 +49,8 @@ HELP = [
     ("/hypothesis [text|clear]", "add your own hypothesis to test, list them, or clear them"),
     ("/workers [n]", "parallel literature researchers"),
     ("/access [full|restricted]", "full: researchers also get a shell and files anywhere (engineers always have a shell)"),
+    ("/sandbox [auto|on|off]", "limit agents' commands to the run's folders, away from your keys, personal files, and other programs"),
+    ("/browser [auto|show|off]", "agen1's own browser: auto is hidden, show opens its window (agen1 browser install gets it)"),
     ("/memory [auto|local|cloud|off]", "long-term memory across runs (mem0)"),
     ("/set [option value]", "any run option, e.g. /set request_timeout 180; /set alone lists them"),
     ("/config", "show every setting"),
@@ -69,7 +73,7 @@ HELP = [
 ]
 ALIASES = {"exit": "quit", "q": "quit", "h": "help", "?": "help", "settings": "config", "file": "files",
            "hypotheses": "hypothesis", "material": "add", "attach": "add", "duration": "time", "hours": "time"}
-FLAG_COMMANDS = ("build", "reasoning", "verbose", "demo")
+FLAG_COMMANDS = ("reasoning", "verbose", "demo")
 
 
 def settings_path():
@@ -134,6 +138,10 @@ class Session:
         for name, value in given.items():
             if name not in PER_RUN and value != defaults[name]:
                 self.options[name] = value
+        if given["must_build"]:
+            self.options["build"] = True
+        elif not given["build"]:
+            self.options["must_build"] = False
         if given["seconds"] is not None:
             self.options["hours"] = given["seconds"] / 3600
         self.question = given["topic"] or ""
@@ -246,7 +254,8 @@ class Session:
                 research = duration(parse_share(o["research_time"], total))
             except ValueError:
                 research = o["research_time"]
-            plan = f"{duration(total)}: research up to {research}, then build and benchmark, then write"
+            plan = (f"{duration(total)}: research up to {research}, then build and benchmark, then write" if o["must_build"] else
+                    f"{duration(total)}: research, then build and benchmark if the question needs it, then write")
         else:
             plan = f"{duration(total)}: literature research and paper only"
         return f"{plan} · reasoning {'off' if o['no_reasoning'] else 'on'} · {o['access']} access"
@@ -423,7 +432,7 @@ class Session:
         parse_share(arg, 3600)
         self.set("research_time", arg.strip())
         if not self.options["build"]:
-            self.warn("The build phase is off, so research takes the whole session; /build on turns it back on")
+            self.warn("The build phase is off, so research takes the whole session; /build auto turns it back on")
         self.ok(f"Session: {self.plan_line()}")
 
     def flag(self, arg, name, label, invert=False):
@@ -437,7 +446,16 @@ class Session:
         self.ok(f"{label} {'on' if value else 'off'}")
 
     def cmd_build(self, arg):
-        self.flag(arg, "build", "Build")
+        o = self.options
+        if arg:
+            value = None if arg.strip().lower() == "auto" else switch(arg)
+            if value is None and arg.strip().lower() != "auto":
+                raise ValueError("Use /build auto, /build on, or /build off")
+            self.set("build", value is not False)
+            self.set("must_build", value is True)
+        state = ("off: literature papers only" if not o["build"] else "on: every study writes and runs code" if o["must_build"]
+                 else "auto: agen1 decides from the question")
+        self.ok(f"Build {state}") if arg else self.show("Build", state)
 
     def cmd_reasoning(self, arg):
         self.flag(arg, "no_reasoning", "Reasoning", invert=True)
@@ -485,8 +503,22 @@ class Session:
         if not arg:
             return self.show("Access", self.options["access"])
         self.set("access", self.convert(self.option("access"), arg.lower()))
-        self.ok("Full access: researchers may run shell commands and file tools reach the whole computer" if self.options["access"] == "full"
+        self.ok("Full access: researchers may run shell commands and read files outside the run, within what the sandbox allows (/sandbox)" if self.options["access"] == "full"
                 else "Restricted access: researchers get no shell and files stay in the run directory; engineers still run shell commands")
+
+    def cmd_sandbox(self, arg):
+        if not arg:
+            return self.show("Sandbox", self.options["sandbox"] + (f" ({why})" if self.options["sandbox"] != "off" and (why := sandbox_unavailable()) else ""))
+        self.set("sandbox", self.convert(self.option("sandbox"), arg.lower()))
+        why = sandbox_unavailable()
+        self.ok("No sandbox: agents' commands run with your full permissions" if self.options["sandbox"] == "off" else
+                f"Sandbox: {self.options['sandbox']}" + (f", but it cannot run here: {why}" if why else "; agents' commands stay in the run's folders"))
+
+    def cmd_browser(self, arg):
+        if not arg:
+            return self.show("Browser", self.options["browser"])
+        self.set("browser", self.convert(self.option("browser"), arg.lower()))
+        self.ok(f"Browser: {self.options['browser']}" + ("" if electron_path() or self.options["browser"] == "off" else f"; it is not installed yet ({INSTALL_HINT} in a terminal)"))
 
     def cmd_memory(self, arg):
         if not arg:
@@ -745,6 +777,12 @@ def setup_readline(session):
             return [n + " " for n in session.actions if n not in PER_RUN and n.startswith(text)]
         if first.lstrip("/") in FLAG_COMMANDS:
             return [w for w in ("on", "off") if w.startswith(text)]
+        if first == "/build":
+            return [w for w in ("auto", "on", "off") if w.startswith(text)]
+        if first == "/sandbox":
+            return [w for w in SANDBOX_MODES if w.startswith(text)]
+        if first == "/browser":
+            return [w for w in BROWSER_MODES if w.startswith(text)]
         if first == "/memory":
             return [w for w in ("auto", "local", "cloud", "off") if w.startswith(text)]
         if first == "/access":

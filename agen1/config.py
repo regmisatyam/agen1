@@ -9,6 +9,10 @@ import re
 DURATION = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(%|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\s*$", re.I)
 
 
+# Research share of a session until the study plan decides it.
+DEFAULT_SHARE = "40%"
+
+
 def load_env_file(path):
     """Load KEY=value lines from a .env file. Variables already set in the environment win,
     and empty values are skipped, so a copied template does not mark keys as configured."""
@@ -38,9 +42,11 @@ def load_env_file(path):
 
 def parse_share(text, total_seconds):
     """Seconds for a share of the session: "40%", "90s", "45m" or "1.5h"."""
+    if str(text).strip().lower() == "auto":
+        text = DEFAULT_SHARE
     match = DURATION.match(str(text))
     if not match:
-        raise ValueError(f"--research-time {text!r}: use a percentage or a duration with a unit, e.g. 40%, 90s, 45m, 1.5h")
+        raise ValueError(f"--research-time {text!r}: use auto, a percentage, or a duration with a unit, e.g. 40%, 90s, 45m, 1.5h")
     value, unit = float(match[1]), match[2].lower()
     if unit == "%":
         if value > 100:
@@ -98,7 +104,13 @@ class Config:
     # Build phase: after research, turn hypotheses into code, benchmarks, and measured results.
     # The CLI enables it; library callers opt in.
     build: bool = False
+    # agen1 decides from the question whether to write code at all, how to split the time, whether the
+    # paper needs figures, and which sections it has (see strategy.py). The CLI enables it.
+    decide: bool = False
+    # Build whatever agen1 would decide (--build).
+    must_build: bool = False
     # Share of the session for research; the rest, minus the writing reserve, is for building.
+    # "auto" lets the study plan set it, and is 40% until then.
     research_time: str = "40%"
     hypotheses: list[str] = field(default_factory=list)
     max_hypotheses: int = 3
@@ -112,9 +124,18 @@ class Config:
     memory_user: str = "agen1"
     memory_infer: bool = False
     memory_config: Path | None = None
+    # agen1's own browser: auto uses it hidden when it is installed, show opens its window, off.
+    browser: str = "off"
+    # The sandbox agents' commands run in (sandbox.py): auto uses it where the computer has one, on
+    # insists on it, off. The CLI turns it on.
+    sandbox: str = "off"
+    # Folders and files outside the run that agents may read.
+    allow_read: list[Path] = field(default_factory=list)
     # Refine an existing run: research and build again where its last paper fell short. The text
     # (possibly empty) is the user's focus for the new iteration; None means a normal run.
     refine: str | None = None
+    # Only write the paper again, from the run's saved evidence and results.
+    write_only: bool = False
 
     def research_seconds(self):
         return parse_share(self.research_time, self.hours * 3600)
@@ -151,6 +172,8 @@ class Config:
             raise ValueError("LLM URL must use http or https")
         if self.full_access and not (self.allow_shell or self.build):
             raise ValueError("--full-access requires --allow-shell or the build phase")
+        if self.must_build and not self.build:
+            raise ValueError("Choose either --build or --research-only")
         self.research_seconds()
         for name in ("command_timeout", "bench_interval"):
             value = getattr(self, name)
@@ -162,5 +185,9 @@ class Config:
             raise ValueError("Give at most 10 non-empty --hypothesis statements")
         if self.memory not in ("auto", "local", "cloud", "off"):
             raise ValueError("memory must be auto, local, cloud, or off")
+        if self.browser not in ("auto", "show", "off"):
+            raise ValueError("browser must be auto, show, or off")
+        if self.sandbox not in ("auto", "on", "off"):
+            raise ValueError("sandbox must be auto, on, or off")
         if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,99}$", self.memory_user):
             raise ValueError("memory_user must be 1-100 letters, digits, '.', '_', '@' or '-'")

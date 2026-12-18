@@ -461,7 +461,9 @@ class LLM:
 DROPPED_TOKENS = 16
 # JSON types of tool arguments, by name, for tool definitions; the rest are strings.
 ARG_TYPES = {"offset": {"type": "integer"}, "limit": {"type": "integer"}, "tail": {"type": "integer"},
-             "timeout": {"type": "number"}, "metrics": {"type": "object"},
+             "timeout": {"type": "number"}, "seconds": {"type": "number"}, "target": {"type": "number"},
+             "element": {"type": "integer"}, "submit": {"type": "boolean"}, "direction": {"type": "string", "enum": ["up", "down", "top", "bottom"]},
+             "if_true": {"type": "number"}, "if_false": {"type": "number"}, "metrics": {"type": "object"},
              "citations": {"type": "array", "items": {"type": "string"}}, "names": {"type": "array", "items": {"type": "string"}}}
 # "- note(text: str, citations: list[str], quote: str = ""): save a finding ...", as tool lists in prompts
 # read, or several tools sharing a line: "- search_web(query: str), fetch_page(url: str): look up ...".

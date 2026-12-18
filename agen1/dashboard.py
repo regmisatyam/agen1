@@ -9,7 +9,7 @@ from .benchmarks import fmt, history, standings
 from .refine import current_results, iterations, load_feedback
 
 
-COLORS = {"pass": "32", "supported": "32", "complete": "32", "below_target": "33", "inconclusive": "33", "no_metric": "33",
+COLORS = {"pass": "32", "measured": "36", "supported": "32", "complete": "32", "below_target": "33", "inconclusive": "33", "no_metric": "33",
           "untested": "90", "fail": "31", "timeout": "31", "refuted": "31", "research": "36", "build": "35", "writing": "34"}
 
 
@@ -138,7 +138,7 @@ def render(run_dir, color=False, width=110):
             criteria = len(registration.get("benchmarks") or {})
             parts.append(f"{criteria} {'criterion' if criteria == 1 else 'criteria'} pre-registered, {len(deviations)} deviation{'' if len(deviations) == 1 else 's'}")
         if reproduction.get("total"):
-            parts.append(f"{reproduction['reproduced']}/{reproduction['total']} benchmarks reproduced in a clean copy")
+            parts.append(f"{reproduction['reproduced']}/{reproduction['total']} benchmarks reproduced in a clean copy" + (" before the last repair" if reproduction.get("before_repair") else ""))
         if review:
             found = review.get("issues") or []
             parts.append(f"code review: {sum(i['severity'] in ('critical', 'major') for i in found)} serious, "

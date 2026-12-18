@@ -57,7 +57,13 @@ AGEN1_BASE_URL=http://127.0.0.1:8000/v1   # your server, ending in /v1
 AGEN1_MODEL=your-served-model-id          # exactly as listed by GET /v1/models
 LOCAL_LLM_API_KEY=                        # only if the server needs one
 SEMANTIC_SCHOLAR_API_KEY=                 # optional, raises paper-search rate limits
-BRAVE_SEARCH_API_KEY=                     # optional, enables web search
+BRAVE_SEARCH_API_KEY=                     # optional, web search through Brave's API
+```
+
+Optional, with Node.js installed: agen1's own browser. Agents then read pages that need JavaScript, and web search works without a Brave key.
+
+```bash
+agen1 browser install
 ```
 
 `agen1` reads `./.env` and then `~/.agen1/.env` on every command. Anything you `export` in your shell takes precedence. Then check:
@@ -66,7 +72,7 @@ BRAVE_SEARCH_API_KEY=                     # optional, enables web search
 agen1 doctor
 ```
 
-It lists which keys are set, whether PDF and memory support are installed, the models your server offers, and the model's **context window** (for example `Context window: 200,000 tokens (reported by the server)`). Fix `AGEN1_MODEL` if it is not in the list. Runs use the reported window automatically; set `AGEN1_CONTEXT_LIMIT` only if the server does not report one, or to use less of it.
+It lists which keys are set, whether PDF support, memory, and agen1's browser are installed, how the web is searched, the models your server offers, and the model's **context window** (for example `Context window: 200,000 tokens (reported by the server)`). Fix `AGEN1_MODEL` if it is not in the list. Runs use the reported window automatically; set `AGEN1_CONTEXT_LIMIT` only if the server does not report one, or to use less of it.
 
 ## 4. First live run
 
@@ -83,7 +89,7 @@ What the options mean:
 | Option | Why |
 | --- | --- |
 | `--seconds 900` | the whole session: 15 minutes, including building and writing |
-| `--research-time 5m` | literature research gets up to 5 minutes; building gets the next 7 (plus any research time left unused); the last 3 are reserved for writing |
+| `--research-time 5m` | literature research gets up to 5 minutes; building gets the next 7 (plus any research time left unused); the last 3 are reserved for writing. Leave it out and agen1 decides from the question, as it does whether to write code at all (`--build` and `--research-only` decide for it) |
 | `--no-reasoning` | starts with thinking off; reasoning models otherwise spend their output budget thinking |
 | `--request-timeout 180`, `--stall-seconds 600` | generous limits for a local model |
 
@@ -119,6 +125,8 @@ Once the builder has written `benchmarks.json` (its first job), you can run the 
 agen1 bench runs/first            # on a snapshot copy, so it never collides with the agent's edits
 agen1 bench runs/first --list     # what each benchmark runs
 cat runs/first/BENCHMARKS.md      # scoreboard: latest, best, target, trend
+agen1 bench --all --check         # what would stop the benchmarks of any run in runs/? (runs nothing)
+agen1 bench --all                 # run them all, with one report in runs/BENCHMARKS-ALL.md
 git -C runs/first/project log --oneline   # a commit at every automatic benchmark run
 tail -f runs/first/activity.md    # every action in plain text
 ```
@@ -132,7 +140,7 @@ cat runs/first/paper.md          # the same paper in Markdown
 cat runs/first/results.json
 ```
 
-Before writing, agen1 plans the study (`plan.json`: goal, key questions, success criteria), and after writing it fact-checks every cited claim against its source (`verification.json`). In the build, success criteria are frozen before the results (`preregistration.json`), recorded numbers must come from program output, a code reviewer checks the experiments (`code_review.json`), and the benchmarks are re-run in a clean copy of the code with another seed (`reproduction.json`); the paper's appendix reports all of it. The paper follows an IEEE layout (Abstract, Introduction, Related Work, Methodology, Experimental Setup, Results, Discussion, Limitations, Conclusion, References, and a reproducibility appendix). Its figures are the engineers' plots plus charts agen1 draws from the benchmark history; its tables include the measured benchmark results and the hypothesis verdicts. Citations are numbered [1], [2], … with an IEEE-style reference list; each reference keeps its source ID in an HTML comment, so you can find it in `sources.json`. The paper reports only the measurements in `benchmarks/history.jsonl` and `results.json`. It is an AI-generated draft: check the citations, the code in `project/`, and whether the benchmarks really test the hypotheses.
+Before anything else, agen1 plans the study (`plan.json`: goal, key questions, success criteria, and under `strategy` what it decided about code, figures, time, and the paper's sections, with reasons). The build follows `workplan.json`, whose steps the engine checks itself. After writing, agen1 fact-checks every cited claim against its source (`verification.json`). In the build, success criteria are frozen before the results (`preregistration.json`), recorded numbers must come from program output, a code reviewer checks the experiments (`code_review.json`), and the benchmarks are re-run in a clean copy of the code with another seed (`reproduction.json`); the paper's appendix reports all of it. The paper follows an IEEE layout, with sections chosen for the study between the Introduction and the Conclusion, and a reproducibility appendix. Its figures are the engineers' plots plus charts agen1 draws from the benchmark history; its tables include the measured benchmark results and the hypothesis verdicts. Citations are numbered [1], [2], … with an IEEE-style reference list; each reference keeps its source ID in an HTML comment, so you can find it in `sources.json`. The paper reports only the measurements in `benchmarks/history.jsonl` and `results.json`. It is an AI-generated draft: check the citations, the code in `project/`, and whether the benchmarks really test the hypotheses.
 
 ### Improve it: /refine and /feedback
 
@@ -191,7 +199,7 @@ Lower `--compact-at` (for example `0.5`) to keep prompts shorter and steps faste
 
 ## 10. Before long unattended runs
 
-- The engineer runs shell commands **with your user's permissions** in `runs/<name>/project/`. That is a working directory, not a sandbox. For isolation, run agen1 as a separate user, or in a container or VM.
+- Agents' shell commands run in a sandbox on macOS, and on Linux when `bubblewrap` is installed: they write only in the run's folders and cannot read your keys or personal folders. `agen1 doctor` says whether it works on your computer; without one they run **with your user's permissions**. If the data for your question is in a personal folder, add `--allow-read PATH`.
 - Check that `agen1 doctor` reports your model's context window. If it says the server did not report one, set `AGEN1_CONTEXT_LIMIT` (vLLM `max_model_len`).
 - If your GPU serves one request at a time, add `--llm-concurrency 1`.
 - Allow outbound HTTPS to `api.semanticscholar.org`, `api.openalex.org`, `api.search.brave.com`, and the sites your topic needs. The engineer may also need PyPI to install packages.
@@ -205,8 +213,11 @@ Lower `--compact-at` (for example `0.5`) to keep prompts shorter and steps faste
 | `Model returned empty/non-text content` | Not a context-window problem. With `finish_reason=length`, a reasoning model used its whole output budget: add `--no-reasoning`, or raise `--max-output-tokens` and `--request-timeout`. With `finish_reason=stop` and reasoning on, the server's reasoning parser filed the answer as reasoning: turn reasoning off (`/reasoning off`, `--no-reasoning`) and agen1 uses that text as the answer. The `llm_retry` event in `events.jsonl` holds the text. |
 | `ActionFormatError: Your last reply was cut off at the output limit` | The model tried to write more than one reply holds, even after a retry with twice the room. A cut-off `write_file`/`append_file` is saved up to its last complete line instead (a `recovery` event); other replies are told to write in parts with `append_file`. If it keeps happening, raise `--max-output-tokens`. |
 | `ActionFormatError: ... not valid JSON` / `no JSON` | The model's reply was not an action. Look at the `llm_response` event before the error in `events.jsonl` to see what it wrote. |
+| No build, only a literature paper | agen1 decided the question needs no code; `code_reason` in `plan.json` says why. `--build` (or `/build on`) makes it build. |
+| `The search engine asked for a human visitor` | The search page turned agen1's browser away, and agen1 does not get around that. Set `BRAVE_SEARCH_API_KEY`, or another search page in `AGEN1_SEARCH_URL`. |
 | Build phase skipped | Fewer than 30 seconds were left after research. Give the run more time or a smaller `--research-time`. |
 | Benchmarks show `no_metric` | The benchmark did not print its metric. It must print a JSON object on its last line, e.g. `{"accuracy": 0.9}`. |
+| Benchmarks show `fail` | The line below the result says why, such as a missing Python module, and what to do. `agen1 bench RUN_DIR --check` looks for such problems without running anything. |
 | Memory shows `off (mem0 not installed)` | Reinstall with the extra: `uv tool install --force 'agen1[all]'` (or `pip install 'agen1[memory]'`). |
 | Memory errors about a lock | Another process (a run, or `agen1 memory`) is using the local store; only one can at a time. |
 | Paper is a fallback | See `summary.json` and the `error`/`recovery` events in `events.jsonl`. |

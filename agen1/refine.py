@@ -26,7 +26,7 @@ ARCHIVED = ("paper.md", "paper.html", "plan.json", "hypotheses.json", "results.j
             "verification.json", "figures.json", "BENCHMARKS.md", "preregistration.json", "reproduction.json", "code_review.json")
 # Sections of a paper that say what is still open.
 OPEN_SECTIONS = re.compile(r"conclusion|future|limitation|threat|open problem|discussion", re.I)
-SUCCESS = ("pass",)
+SUCCESS = ("pass", "measured")
 
 
 def now():
@@ -185,15 +185,18 @@ def outcomes(run_dir):
         if record.get("verdict") == "supported" and check.get("met") is False:
             unsuccessful.append(f"{record.get('hypothesis')} was recorded as supported, but the final measurements miss its registered criteria: "
                                 + "; ".join(check.get("problems") or [])[:400])
-    for row in (read_json(run / "reproduction.json", {}) or {}).get("benchmarks") or []:
+    reproduction = read_json(run / "reproduction.json", {}) or {}
+    for row in reproduction.get("benchmarks") or []:
         if row.get("verdict") in ("failed", "not reproduced", "differs"):
             unsuccessful.append(f"Benchmark {row.get('name')} {row.get('verdict')} when re-run in a clean copy of the code with other seeds "
-                                f"(measured {row.get('original')}, re-run {row.get('reproduced')})")
+                                f"(measured {row.get('original')}, re-run {row.get('reproduced')})"
+                                + ("; the code was repaired afterwards and not checked again" if reproduction.get("before_repair") else ""))
     for issue in ((read_json(run / "code_review.json", {}) or {}).get("issues") or [])[:6]:
         if issue.get("severity") in ("critical", "major"):
             unsuccessful.append(f"Code review ({issue['severity']}) of {issue.get('file')}: {str(issue.get('problem'))[:300]}")
     for deviation in (read_json(run / "preregistration.json", {}) or {}).get("deviations") or []:
-        if deviation.get("direction") != "stricter":
+        # An amendment corrects a criterion that could not test its statement, and is reported as such.
+        if deviation.get("direction") not in ("stricter", "amended"):
             unsuccessful.append(f"Benchmark {deviation.get('benchmark')}'s {deviation.get('field')} was changed from {deviation.get('registered')} to "
                                 f"{deviation.get('now')} after its first result, a deviation from the pre-registration")
     for issue in (verification.get("issues") or [])[:8]:

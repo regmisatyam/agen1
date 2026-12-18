@@ -2,10 +2,10 @@
 
 An autonomous research agent with mixture of expert for your research problem. Give it a question and a time budget, and it will:
 
-1. **Plan** the study: the main goal, the key questions, success criteria, and the figures the paper needs.
-2. **Research** the literature with parallel agents (arXiv, Semantic Scholar, OpenAlex, Brave, full-text PDFs), saving source-linked findings, then follow up on the questions still unanswered.
+1. **Plan** the study from your question: the main goal, the key questions, success criteria, whether answering it needs code at all, how to split the time, whether figures would help, and what the paper should contain.
+2. **Research** the literature with parallel agents (arXiv, Semantic Scholar, OpenAlex, Brave, full-text PDFs, and the web in [agen1's own browser](#agen1s-own-browser)), saving source-linked findings, then follow up on the questions still unanswered.
 3. **Hypothesize**: turn those findings into testable, computational hypotheses.
-4. **Build and run**: engineer agents with a real terminal write benchmarks first, then the system, run experiments with baselines, seeds, and significance tests, and draw figures suited to the data. You can check the benchmarks at any time while it works.
+4. **Build and run** (when the question needs it): engineer agents with a real terminal write benchmarks first, then the system, run experiments with baselines, seeds, and significance tests, and draw figures suited to the data. You can check the benchmarks at any time while it works.
 5. **Write and fact-check** an IEEE-style paper with figures, tables, and numbered references, checking every cited claim against its source.
 6. **Refine**: `/refine` starts a new iteration where the paper fell short, and `/feedback` corrects the agents when they get something wrong.
 
@@ -16,7 +16,7 @@ It runs against any OpenAI-compatible model server (vLLM, Ollama, LM Studio), ke
 ```
  session (--hours / --seconds)
  ├─ research ─────────────┤├─ build: hypotheses → benchmarks → code → experiments ─┤├─ write ─┤
- │  --research-time (40%)  ││  the rest of the session                               ││ ≤ 5 min │
+ │  --research-time (auto) ││  the rest of the session                               ││ ≤ 5 min │
  │  unused time rolls over ─┘│  benchmarks re-run every --bench-interval              ││  paper  │
 ```
 
@@ -37,6 +37,8 @@ pip install 'agen1[all]'       # into the current environment
 ```
 
 `[all]` adds PDF reading and mem0 memory; plain `agen1` is the dependency-free core. Update with `agen1 update`, check with `agen1 --version`, remove with `uv tool uninstall agen1` (or `pipx uninstall agen1`).
+
+For pages that need JavaScript, and for web search without an API key, also install [agen1's own browser](#agen1s-own-browser) (needs Node.js): `agen1 browser install`.
 
 Developing agen1 itself? Clone the repository and `pip install -e '.[all]'` in a virtualenv.
 
@@ -74,14 +76,15 @@ Typing a question starts the run in the same terminal; `Ctrl+C` stops it and wri
 | Command | What it sets |
 | --- | --- |
 | `/time 2h` · `90m` · `1h30m` · `2d` | Session length |
-| `/research 40%` · `45m` | Research share; the rest builds and benchmarks |
-| `/build on\|off` | Build phase (off: literature paper only) |
+| `/research auto` · `40%` · `45m` | Research share; the rest builds and benchmarks (auto: the study plan decides) |
+| `/build auto\|on\|off` | Build phase: auto lets agen1 decide from the question; off writes a literature paper only |
+| `/browser auto\|show\|off` | agen1's own browser: hidden, with its window open, or not used |
 | `/reasoning on\|off` | Model thinking before answers |
 | `/url <base-url>` · `/model [id]` | Model server; `/model` alone lists what it serves |
 | `/add <path…>` · `/proposal <path…>` · `/files [clear]` | Supporting files and scope-setting proposals |
 | `/hypothesis [text\|clear]` | Your own hypotheses instead of the model's |
 | `/workers n` · `/memory auto\|local\|cloud\|off` | Researchers and long-term memory |
-| `/access full\|restricted` | Full (default): research agents also get a shell, and file tools reach the whole computer |
+| `/access full\|restricted` | Full (default): research agents also get a shell, and file tools reach what the sandbox allows |
 | `/set [option value]` | Any `run` option, e.g. `/set request_timeout 180`; `/set` alone lists them |
 | `/runs` · `/resume [n\|dir]` · `/status [n\|dir]` | List, continue, or inspect runs in `./runs` |
 | `/refine [n] [focus]` | A new iteration of the latest run (or run *n*), researching and building where its paper fell short |
@@ -123,41 +126,85 @@ git -C runs/bloom/project log --oneline   # one commit per automatic benchmark r
 
 `Ctrl+C` stops the agents and still writes the paper. Re-running the same `--run-dir` resumes it.
 
+### What agen1 decides, and how to decide it yourself
+
+The planner reads your question and decides how to answer it. Its decisions, each with its reason, are in the log and in `plan.json` under `strategy`:
+
+| Decision | How it shows | Your override |
+| --- | --- | --- |
+| **Whether to write code.** A question about what happened, what is known, or what something means gets a literature paper, and the whole session goes to research. A question whose answer has to be measured gets a build phase. The planner also estimates how long the experiment would take; one that cannot fit the session is made smaller or replaced by published evidence. After reading, the scientist may still find that no experiment here would help, and the time goes back to research. | `needs_code`, `code_reason` | `--build` or `--research-only` |
+| **How to split the time**, when there is a build | `research_share` | `--research-time` |
+| **Whether figures would help** | `needs_figures`, `figures_reason` | `/feedback` |
+| **What the paper contains.** Sections are chosen for the study, then revised by an editor once the results are in. The editor may also leave out a figure that adds nothing, or chart numbers the sources report (only numbers found in those sources). An introduction, limitations, and an answer are always there, and method and results whenever experiments ran. | `paper` | `--proposal` with the outline you want |
+
+If the model gives no usable plan, agen1 asks once more and says what was wrong, then plans by rule from the wording of the question.
+
 ### Splitting the time
 
-`--research-time` sets how much of the session goes to literature research; the rest (minus a writing reserve of 20%, at most five minutes) builds and runs the system.
+`--research-time` sets how much of the session goes to literature research; the rest (minus a writing reserve of 20%, at most five minutes) builds and runs the system. With `auto`, the default, the study plan sets the share. A value in `.env` (`AGEN1_RESEARCH_TIME=40%`) counts as your choice, so remove it or set it to `auto` to let agen1 decide.
 
 | Command | Research | Build | Write |
 | --- | --- | --- | --- |
-| `--hours 1` (default `--research-time 40%`) | up to 24 min | ≥ 31 min | 5 min |
+| `--hours 1 --research-time 40%` | up to 24 min | ≥ 31 min | 5 min |
 | `--hours 4 --research-time 1h` | up to 60 min | ≥ 175 min | 5 min |
 | `--hours 2 --research-time 0%` | skipped: builds on saved evidence | 115 min | 5 min |
 | `--hours 1 --research-only` | 55 min | none | 5 min |
 
-Research **may finish early** once its assignments are covered and every retrieved source is read; its unused time rolls over to the build phase. Research is never cut short by building. Accepted forms: `40%`, `90s`, `45m`, `1.5h`. Set a default with `AGEN1_RESEARCH_TIME` in `.env`.
+Research **may finish early** once its assignments are covered and every retrieved source is read; its unused time rolls over to the build phase. Research is never cut short by building. Accepted forms: `auto`, `40%`, `90s`, `45m`, `1.5h`. Set a default with `AGEN1_RESEARCH_TIME` in `.env`.
 
 Supply your own hypotheses instead of the model's with `--hypothesis "..."` (repeatable). On resume, the saved `hypotheses.json` is reused unless you pass new ones.
 
+## agen1's own browser
+
+agen1 has its own browser, an [Electron](https://www.electronjs.org) app that only its agents and you use. Install it once (it needs Node.js with npm, and downloads Electron into `~/.agen1/browser`):
+
+```bash
+agen1 browser install
+agen1 browser                                     # open it yourself
+agen1 run "your question" --browser show          # watch the agents browse, one tab each
+```
+
+With it, agents can `browse` pages that need JavaScript, `click` links, `type_text` into a site's search box, `scroll`, and `go_back`. `fetch_page` uses it by itself for pages that show nothing without JavaScript. Web search uses the Brave API when `BRAVE_SEARCH_API_KEY` is set, and a search page in the browser otherwise or when the API fails; `AGEN1_SEARCH=browser` always searches in the browser, and `AGEN1_SEARCH_URL` names another search page (`https://…?q={query}`). Every page read is saved as a source and cited like any other.
+
+The browser itself, not only the prompts, limits what agents can do in it:
+
+- **Reading only.** Agents cannot sign in, fill in password or payment fields, submit forms that send data (POST), upload, download, or grant a page permissions.
+- **Public pages only.** Addresses on your computer or private network, names that point there, and the model server are refused.
+- **No way around a "no".** At a CAPTCHA or bot check, or after HTTP 401, 403, or 429, the agent stops, and the browser does not open that site again in the run. agen1 looks for an open-access copy instead. The browser says what it is in its user agent. Search engines may refuse automated visits too; then web search pauses for 15 minutes, and a Brave API key is the way to avoid it.
+- **Nothing shared.** It starts with an empty profile that is deleted afterwards, agents' tabs are kept apart from yours, and it does not receive the API keys in your environment.
+
 ## The build phase
 
-After research, a *scientist* proposes up to `--max-hypotheses` (default 3) testable hypotheses from the evidence, each with an experiment, baseline, metric, and goal, and saves them to `hypotheses.json`. Then engineers work in `run_dir/project/` with these tools:
+After research, a *scientist* proposes up to `--max-hypotheses` (default 3) testable hypotheses from the evidence, each with an experiment, baseline, metric, goal, target, and the values expected if it is true and if it is false. The engine checks that the target tells those two apart (see [Integrity of the experiments](#integrity-of-the-experiments)) and saves them to `hypotheses.json`. Then engineers work in `run_dir/project/` with these tools:
 
 | Tool | What it does |
 | --- | --- |
 | `shell` | Any bash command in the project, up to `--command-timeout` (default 900 s). Output keeps its start and end. Once `project/.venv` exists, its `python`/`pip` come first on `PATH`. |
-| `start_process` / `process_status` / `stop_process` | Long-running background jobs (training, servers), logged to `project/.agen1/logs/`. |
+| `start_process` / `wait` / `process_status` / `stop_process` | Long-running background jobs (training, servers), logged to `project/.agen1/logs/`. `wait` returns when a job ends or its log shows a pattern, so nobody polls it. |
 | `write_file` / `append_file` / `edit_file` / `read_file` / `list_files` | Atomic file writes, writing long files in parts, exact-snippet edits, chunked reads. |
 | `run_benchmarks` | Run `benchmarks.json` now and see the metrics. |
 | `record_result` | Record a hypothesis verdict (`supported`, `refuted`, `inconclusive`) with measured metrics: n, means, confidence intervals, p-values. The engine checks the numbers and the verdict (see [Integrity of the experiments](#integrity-of-the-experiments)). |
 | `add_figure` / `add_table` | Put a finished plot (PNG, JPG, SVG) or results table (CSV, TSV, Markdown) in the paper, with a caption. Saved in `figures.json`; the latest version of each file is used when the paper is written. |
 | `search_papers` / `search_arxiv` / `search_web` / `fetch_page` / `download_paper` / `read_source` | Look things up: papers and their full text, library docs, sources found during research. |
+| `browse` / `click` / `type_text` / `scroll` / `go_back` | Use [agen1's own browser](#agen1s-own-browser) (when it is installed). |
+| `amend_criterion` | Correct a success criterion that cannot test its statement, in the open (see [Integrity of the experiments](#integrity-of-the-experiments)). |
 | `recall` | Search long-term memory (when mem0 is on). |
 
-The work is split between a **lead engineer**, which plans one to three small, self-contained tasks at a time, and **engineers**, one per task, each starting fresh with only that task's context and ending with a report the lead plans from (see [the agents](#the-agents-and-the-context-each-one-gets)). The order is **benchmarks first** (enforced: while `benchmarks.json` does not exist, a benchmarks task runs before any other), then the system in small tested steps against a baseline, then experiments and `record_result` for every hypothesis. The lead cannot end the build while hypotheses are untested or benchmarks fail and more than two minutes remain (it is refused up to three times). Every task must change something that counts: tasks that only read, grep, or audit documents are ruled out, a planned task that is alike to two earlier ones is not run (the lead is told which), and progress is measured, not reported: after 5 tasks in a row that changed no code, benchmark, file under `results/` or `figures/`, recorded result, or figure, the lead is redirected, and after 12 the build ends and the paper is written. When the run builds, a study plan that calls itself a survey or puts running code out of scope is corrected. Task reports are saved in `tasks.json`. Experiments that need a language model can use `AGEN1_BASE_URL` and `AGEN1_MODEL`, which are set in the engineers' environment.
+The work is split between a **lead engineer**, which keeps a plan of the whole build, and **engineers**, one per step, each starting fresh with only that step's context and ending with a report the lead plans from (see [the agents](#the-agents-and-the-context-each-one-gets)).
 
-Engineers are told to work like a published study: the hypothesis's baseline under the same conditions, a swept independent variable (for example several context lengths), at least five seeds or samples per condition when runs are short, raw per-trial results saved under `project/results/`, mean ± standard deviation with 95% confidence intervals, and a significance test against the baseline (paired t-test, Wilcoxon, or bootstrap) with its p-value and effect size. They draw figures with `paperfigs.py`, a matplotlib toolkit agen1 copies into every project, choosing each figure for its data, and register the figures and summary tables with `add_figure` and `add_table`. The lead cannot end the build while results have no figure or table. Engineers and the scientist are told the computer's CPU, memory, and GPU (CUDA, or `mps` on Apple silicon), so they plan experiments that fit it.
+**The plan** is saved in `workplan.json` and continues after a restart. Each step says what to do, which steps it depends on, and how to tell it is done, as conditions the engine checks itself: a file with enough data rows, a benchmark that reports a value, a recorded result, a registered figure or table, a command that exits with 0. An engineer that calls a step finished while a condition does not hold is told which one and goes on. A step whose conditions already hold is not run, and neither is a "final verification" of finished work. Steps run in order without asking the lead again; the lead revises the plan when a step fails, a review finds a problem, or the plan runs out. If the lead cannot give a plan, the engine makes one by rule: benchmarks, each hypothesis tried small and then in full, figures. When every hypothesis has its result, the plan may be extended at most twice. With little time left, recording what was measured comes before everything else.
 
-> **Permissions:** engineers run commands **with your OS user's permissions**: the internet, `pip`, `git clone`, model downloads, and every file your user can reach. The project directory is its working directory, not a sandbox. With `--access full` (the default) research agents can also run shell commands and file tools reach the whole computer; `--access restricted` (or `/access restricted`) takes the research agents' shell away and keeps their files in the run directory. Run agen1 as a dedicated user, in a container or VM, when that matters. Use `--research-only` to disable building entirely.
+The order is **benchmarks first** (enforced: while `benchmarks.json` does not exist, a benchmarks task runs before any other), then the system in small tested steps against a baseline, then experiments and `record_result` for every hypothesis. The lead cannot end the build while hypotheses are untested or benchmarks fail and more than two minutes remain (it is refused up to three times). Time to record results is kept back: an engineer still working when only that is left is told to stop experimenting and record what was measured, and serious problems the final checks find get one more repair when time allows. Every task must change something that counts: tasks that only read, grep, or audit documents are ruled out, a planned task that is alike to two earlier ones is not run (the lead is told which), and progress is measured from contents, not reported (rewriting the same file is not progress): after 5 tasks in a row that changed no code, benchmark, file under `results/` or `figures/`, recorded result, or figure, the lead is redirected, and after 12 the build ends and the paper is written. When the run builds, a study plan that calls itself a survey or puts running code out of scope is corrected. Task reports are saved in `tasks.json`. Experiments that need a language model can use `AGEN1_BASE_URL` and `AGEN1_MODEL`, which are set in the engineers' environment.
+
+Engineers are told to work like a published study: the hypothesis's baseline under the same conditions, a swept independent variable (for example several context lengths), at least five seeds or samples per condition when runs are short, raw per-trial results saved under `project/results/`, mean ± standard deviation with 95% confidence intervals, and a significance test against the baseline (paired t-test, Wilcoxon, or bootstrap) with its p-value and effect size. The statistics come from `paperstats.py`, a tested toolkit agen1 copies into every project: it pairs samples by their condition rather than by position, refuses to compute from too few samples, and reports a crossover or best setting at the end of the tested range as a bound ("at or below 64, the smallest value tested"). They draw figures with `paperfigs.py`, a matplotlib toolkit agen1 copies into every project, choosing each figure for its data, and register the figures and summary tables with `add_figure` and `add_table`. The lead cannot end the build while results have no figure or table, unless the study plan says it needs none. Engineers and the scientist are told the computer's CPU, memory, and GPU (CUDA, or `mps` on Apple silicon), so they plan experiments that fit it.
+
+> **Permissions:** agents run shell commands, on your computer, in a **sandbox** where one is available: macOS has one built in, and Linux needs `bubblewrap` (`apt install bubblewrap`). `agen1 doctor` says whether yours works. Commands write only in the run's own folders, a temporary folder, and package and model caches. They cannot read your personal folders (Documents, Desktop, Downloads, Mail, browser profiles, ...), your SSH, cloud, and other keys, or `.env` files, and cannot control other programs. They can use the internet, `pip`, `git clone`, and model downloads. API keys and tokens in the environment are never passed to them; `AGEN1_PASS_ENV=HF_TOKEN,WANDB_API_KEY` hands over the ones an experiment needs.
+>
+> - `--allow-read PATH` (or `AGEN1_ALLOW_READ`) opens a folder to agents, such as a dataset in Documents.
+> - `--sandbox on` refuses to start without a sandbox, and `--sandbox off` (or `AGEN1_SANDBOX=off`, or `/sandbox off`) runs commands **with your full permissions**. With `auto`, the default, a computer that has none also runs them with your permissions, and the log says so.
+> - `--access restricted` also takes the research agents' shell away and keeps their files in the run directory. `--research-only` builds nothing.
+>
+> A sandbox is a strong limit, not a guarantee. For untrusted models or material, also use a separate user, a container, or a VM.
 
 ### Benchmarks you can check while it writes
 
@@ -174,29 +221,55 @@ Each command prints its metrics as a JSON object on its **last line**, such as `
 
 | Status | Meaning |
 | --- | --- |
-| `pass` | exit code 0, metric found, target met (or no target) |
+| `pass` | exit code 0, metric found, target met |
+| `measured` | exit code 0, metric found, no target to meet |
 | `below_target` | metric found but short of `target` (in the direction of `goal`) |
 | `no_metric` | exit code 0 but the named metric was not printed |
 | `fail` | non-zero exit code |
 | `timeout` | ran past its `timeout` |
 
+A benchmark without a target that measures its hypothesis's own metric is judged by the hypothesis's target. A run that gave no value also says why and what to do about it: a missing module, command, script, or data file, too little memory, no network, wrong arguments, a crash with its error, or a timeout beside other jobs. A benchmark whose own script calls its numbers placeholders or simulated accuracy, latency, and the like is marked as possibly made up, whatever its status, and cannot support a hypothesis; so is one that only prints numbers typed into it. `python` works in benchmark commands even where only `python3` is installed.
+
 Benchmarks run in three ways, and every run is appended to `benchmarks/history.jsonl` and summarized in `BENCHMARKS.md`:
 
 - **Automatically**, every `--bench-interval` seconds (default 300) while project files have changed, on a **snapshot copy** of the project, so the agent's half-finished edits and the benchmark never collide. Each automatic run commits the project to its own git repository (`project/.git`, hooks disabled, never the repository the run directory sits in), so every score maps to exact code. If git is missing or cannot create the repository, checkpoints are skipped and the log says why.
 - **By the engineer** with `run_benchmarks`, and once more at the end of the build (`final`).
-- **By you**, any time: `agen1 bench RUN_DIR` (snapshot; `--in-place` to run in `project/`; `--only NAME`; `--list`). Exit code 0 means every benchmark passed and 4 means at least one did not.
+- **By you**, any time: `agen1 bench RUN_DIR` (snapshot; `--in-place` to run in `project/`; `--only NAME`; `--list`). Exit code 0 means every benchmark passed or was measured, and 4 means at least one did not.
 
-Benchmark commands are code written by the AI. `agen1 bench` executes it with your permissions.
+To test the benchmarks of **all** your runs at once:
+
+```bash
+agen1 bench --all --check          # run nothing: what would stop them, or makes them meaningless?
+agen1 bench --all                  # run every benchmark of every run in runs/, and report them together
+agen1 bench --all --clean          # the same from the committed code, without its saved results
+```
+
+`--check` reports missing scripts, programs, and Python modules, numbers that may be made up, hypotheses no benchmark measures, and criteria that seem to point the wrong way. `--all` takes another folder as its argument, goes on when one run is broken, and writes `BENCHMARKS-ALL.md` and `.json` there. `--clean` finds benchmarks that only read an old number. `--max-seconds N` stops any one benchmark after that long, and `--no-save` leaves the runs' histories alone.
+
+Benchmark commands are code written by the AI, so `agen1 bench` runs them in the same sandbox as the agents (`--sandbox`, `--allow-read`).
+
+### Scored test questions
+
+```bash
+agen1 eval --list                        # the questions, what each tests, and how long they take
+agen1 eval                               # run all six (about an hour) and score them
+agen1 eval --only speed --only history   # some of them
+agen1 eval -- --model NAME               # options after -- go to every run, to compare models
+agen1 eval --score runs/bloom runs/*/    # run nothing: score finished runs
+```
+
+Unit tests show that the parts work; `agen1 eval` shows whether whole runs do. Its six questions have known answers, and each tests another decision: a question of history that needs no code, a medical question whose answer is no, two that must be measured, one with a false premise, and one whose experiment is far too big for this computer. The checks read the run's files and ask no model: the decision and the answer, leftovers of instructions in the paper, claims without support, untested hypotheses, made-up or impossible numbers, bounds reported as values, benchmarks that do not reproduce, and the kinds of sources. A paper that rests on made-up numbers scores at most 50%. The report in `runs/eval/` compares each question with the report before it. `--least 0.8` exits with 4 when a run scores lower, for use in scripts.
 
 ### Integrity of the experiments
 
 An engineer that grades its own work can talk itself into a result. agen1 does not let it:
 
 - **Pre-registration.** When the scientist saves the hypotheses, each one is frozen in `preregistration.json` with its metric, goal, target, baseline, and analysis plan, before any experiment runs (a revised hypothesis in a `/refine` iteration is registered afresh). Each benchmark's metric, goal, and target are frozen at its first measured value. A later change is a **deviation**: it is recorded and reported in the paper, and the benchmark is still judged by the registered goal and target, or by the new target when it is stricter. Lowering the target after a disappointing number changes nothing.
+- **Criteria that can fail, and for the right reason.** For each hypothesis the scientist states the metric's value expected if the statement is true and if it is false. The target must accept the first and reject the second. If it does not, the scientist is asked once to fix it; then the engine does, before anything is registered. In an old run without those values, an engineer who finds a criterion with no target, or with a goal pointing away from the statement ("lower" registered as "at least"), may correct it with `amend_criterion`. Earlier results stop counting, the experiment runs again, and the paper reports the change. Moving a target in the same direction is always refused.
 - **Measured numbers only.** Every metric passed to `record_result` must match, to the precision it is given with (0.82 for 0.8234), a number the engine captured from a program: a benchmark run, a background-process log, or a data file under `project/results/`. Numbers anywhere else in the project do not count, and neither do numbers the engineers typed: files written with `write_file`, `append_file`, or `edit_file` (unless a program rewrote them since), and any decimal written out in a shell command or in code, so `echo 0.95 > results/acc.txt` or a hard-coded `print(0.95)` is refused (every command is logged in `project/.agen1/commands.jsonl`). A metric is read as a percentage of a measured fraction only when its name says so (`accuracy_pct`), and as arithmetic on the other metrics recorded with it only when its name says that (`gain`, `delta`, `ratio`, `speedup`, ...). Setup values such as `n` or `seeds` may also come from the code. Each recorded metric keeps where it was found (`provenance` in `results.json`: a file, a benchmark, `setup`, or `derived`). A metric nothing measured is refused, with instructions to save it from the analysis. Numbers in the summary that nothing measured are kept but marked `(unverified)`, and the writer is told not to report them. This is a provenance check, not proof: a program can still compute a wrong number, which is what the code review is for.
 - **Verdict check.** `supported` is refused while a registered criterion is unmet: a benchmark tied to the hypothesis misses its registered target, the hypothesis misses its own registered target, or none of the reported p-values (any metric named like `p`, `p_value`, `wilcoxon_p`) survives Holm correction at the registered alpha. Every result is checked again against the final measurements, and the paper's results table shows each check.
 - **Outcomes that never vary.** A results table under `project/results/` whose outcome column has the same value in every row while other columns vary (a threshold every run passes, a metric at a floor or ceiling) cannot tell conditions apart. The lead and engineers see it in their status, `record_result` warns about it, and the writer must say that no conclusion follows from it.
-- **Code review.** Once the first result is recorded (with at least 15 minutes left), and again when the lead ends the build, a code reviewer reads the experiment code (the benchmarks' scripts first) for data leakage, hard-coded or cached results, benchmarks that measure the wrong thing, unfair baselines, statistical mistakes, and bugs that change the numbers, and simulation accounting (a cost paid for an action that did not happen, a resource counted twice, a cap that silently stops a process). It must quote the code it blames; an issue whose quote is not in the file is dropped. Critical or major problems send the lead back to fix them and record the affected results again (up to three reviews, never of unchanged code), and the code is reviewed once more at the end if it changed. Saved in `code_review.json`.
+- **Code review.** Once the first result is recorded (with at least 15 minutes left, or 40% of a shorter build), and again when every hypothesis has its result, before anything optional is planned, a code reviewer reads the experiment code (the benchmarks' scripts first) for data leakage, hard-coded or cached results, benchmarks that measure the wrong thing, unfair baselines, statistical mistakes, and bugs that change the numbers, and simulation accounting (a cost paid for an action that did not happen, a resource counted twice, a cap that silently stops a process). It must quote the code it blames; an issue whose quote is not in the file is dropped. Critical or major problems reopen the results they concern: the lead has to have them fixed and recorded again (up to three reviews, never of unchanged code), and the code is reviewed once more at the end if it changed. Saved in `code_review.json`.
 - **Clean-copy re-run.** After the final benchmark run, the committed code (`git archive` of the project's last commit) is copied to a fresh directory without `results/`, `figures/`, and logs, with the virtualenv, data, models, and checkpoints linked, and every benchmark runs again with `AGEN1_SEED=1`, then `2` and `3` while the time left allows (engineers seed their random generators from `AGEN1_SEED`). A benchmark that only reads saved results fails there. Each is marked reproduced only when every seed agrees, otherwise not reproduced (the other side of its target), differs (more than 15% apart, without a target), failed, or unfinished, in `reproduction.json`. It is a re-run of the same code on the same machine, not an independent replication, and the paper says so. The build keeps time for this at the end: about twice what one benchmark run takes.
 
 The paper's appendix reports the pre-registration and its deviations, the re-run, and the code review, and the writer must report deviations, failed checks, results that did not reproduce, and serious code problems. Each of them is also something `/refine` sets out to fix.
@@ -257,6 +330,10 @@ agen1 run "How might a lid affect the cooling rate of a cup of water?" \
 
 `--proposal` supplies goals, scope, and constraints; `--material` supplies notes, papers, or datasets. Both become citable sources; agents read further with `read_material`. Supported: `.txt .md .markdown .rst .csv .tsv .json .jsonl .html .htm`, PDF (with the `pdf` extra, first 30 pages, no OCR), and DOCX. Each input is limited to 20 MB and 200,000 extracted characters. Snapshots are stored under `materials/`. Supplied claims are treated as unverified, and document text never authorizes actions. To add files later, stop the run, then `agen1 add-material --run-dir runs/cooling --material more.txt` and resume.
 
+## Write a paper again
+
+When the model server fails while the paper is written, agen1 saves a plain list of the evidence instead and says so. Nothing is lost: `agen1 run --run-dir DIR --write-only` researches and builds nothing, and writes the paper from the run's saved findings, results, and figures. The earlier paper is kept beside it as `paper.before-<time>.md`.
+
 ## Refine and correct a run
 
 A finished run tells you what it could not show. `/refine` (or `agen1 run --run-dir DIR --refine ["focus"]`) starts the next iteration of the same run:
@@ -276,20 +353,21 @@ Against hallucination and confabulation, agen1 also checks itself:
 
 ## What each phase does automatically
 
-1. **Planner** works out the study first: the main goal, the deliverable, the study type and domain, 3 to 6 key questions, success criteria, the figures the paper should show (chosen for the data), and the risks; then one assignment per researcher, each naming the questions it answers. All of it is saved in `plan.json`, and every later agent works toward that goal.
+1. **Planner** works out the study first: the main goal, the deliverable, the study type and domain, 3 to 6 key questions, success criteria, whether code and figures are needed, the paper's sections, and the risks (see [What agen1 decides](#what-agen1-decides-and-how-to-decide-it-yourself)); then one assignment per researcher, each naming the questions it answers. All of it is saved in `plan.json`, and every later agent works toward that goal.
 2. **Researchers** search, read, and save source-linked notes. A watchdog cancels agents with no progress within `--stall-seconds`; three identical calls, eight unproductive actions, ten actions without a note, or four consecutive failures also stop one. A model-based reviewer can redirect or stop workers every 30 s.
 3. **Gap review**: when the assignments are done and at least 3 minutes of research remain, a reviewer checks the findings against the key questions and sends researchers after the unanswered or weakly supported ones (up to two follow-up rounds).
-4. **Research restarts**: if a researcher fails or sources remain unread, research restarts while research time remains (up to `--max-restarts`), alternating `agents-simplified` (reasoning off, smaller context) and `direct` (the engine searches and asks the model about one source at a time; if the model is down it saves labelled verbatim excerpts).
-5. **Scientist** proposes hypotheses (falls back to yours, or to one generic hypothesis, if the model fails).
-6. **Lead and engineers** build and test as described above, with automatic benchmark runs and git checkpoints. If the lead cannot produce a plan, a default task is used: benchmarks first, then the next untested hypothesis. The hypotheses are pre-registered first, a code reviewer checks the experiments before the build may end, and the benchmarks are reproduced in a clean copy at the end (see [Integrity of the experiments](#integrity-of-the-experiments)).
-7. **Writer** produces the paper from every note (or analyst digests of them) plus the hypotheses, benchmark measurements, recorded results, and figures and tables. Citations must be real source IDs, or an honest fallback paper is assembled from the saved files instead. A hypothesis without a recorded result is reported as untested. The paper states the research questions and answers each, and its conclusion says whether each success criterion was met. See [the paper](#the-paper).
-8. **Fact-checker** checks the draft's claims against their sources and the measurements, as described in [Refine and correct a run](#refine-and-correct-a-run).
+4. **Research restarts**: if a researcher fails or sources remain unread, research restarts while research time remains (up to `--max-restarts`), alternating `agents-simplified` (reasoning off, smaller context) and `direct` (the engine searches with the key questions and asks the model about one source at a time, the ones that bear on the question first; if the model is down it saves labelled verbatim excerpts). A successor is told what the earlier researcher tried, why it stopped, and what to do instead.
+5. **Scientist** proposes hypotheses (falls back to yours, or to one that compares the main approach with a baseline, if the model fails), or says why no experiment here would help.
+6. **Lead and engineers** build and test as described above, with automatic benchmark runs and git checkpoints. The hypotheses are pre-registered first, a code reviewer checks the experiments before the build may end, and the benchmarks are reproduced in a clean copy at the end (see [Integrity of the experiments](#integrity-of-the-experiments)).
+7. **Editor** decides what the paper contains now that the results are in: its sections, and which figures and tables help the reader. It cannot leave out the engine's own results table, and whatever it leaves out is listed in the appendix with the reason.
+8. **Writer** produces the paper from every note (or analyst digests of them) plus the hypotheses, benchmark measurements, recorded results, and figures and tables. Citations must be real source IDs, or an honest fallback paper is assembled from the saved files instead. A hypothesis without a recorded result is reported as untested. The paper states the research questions and answers each, and its conclusion says whether each success criterion was met. See [the paper](#the-paper).
+9. **Fact-checker** checks the draft's claims against their sources and the measurements, as described in [Refine and correct a run](#refine-and-correct-a-run).
 
 ## The paper
 
 `paper.md` is written like an IEEE paper, and `paper.html` is the same paper as one self-contained page (figures embedded) to read, share, or print to PDF from a browser.
 
-- **Structure.** With experiments: Abstract, Index Terms, I. Introduction (with contributions), II. Related Work, III. Methodology, IV. Experimental Setup, V. Results, VI. Discussion, VII. Limitations and Threats to Validity, VIII. Conclusion and Future Work. A literature-only run gets a survey structure (Background, Review Method, Findings with a comparison table, Open Problems). Both end with the references, and a build adds **Appendix A. Verification record**: the git commit of `project/`, the computer, the agent's model and time, where every measurement is logged, and each benchmark's command.
+- **Structure.** An abstract and index terms, then the sections the planner and the editor chose for this study, numbered in IEEE style. An introduction, limitations, and a conclusion are always among them, and method and results when experiments ran. Without a usable outline, a paper with experiments has Introduction, Related Work, Methodology, Experimental Setup, Results, Discussion, Limitations, and Conclusion, and a literature-only run gets a survey structure. Both end with the references, and a build adds **Appendix A. Verification record**: the git commit of `project/`, the computer, the agent's model and time, where every measurement is logged, and each benchmark's command.
 - **Figures and tables.** The engineers' registered figures and tables, plus ones agen1 makes from what it measured itself: a chart of each benchmark's value across its runs with the target line (`figures/benchmark-*.svg`), a table of benchmark results, and a table of hypotheses and verdicts. The writer places each with a marker where it belongs and discusses it; any it does not place go before the Discussion. Figures are numbered Fig. 1, 2, …; tables Table I, II, ….
 - **References.** The writer cites source IDs, which are checked against the retrieved sources and then numbered [1], [2], … in order of first citation. The reference list is in IEEE style, built from the search APIs' metadata: authors as initials and surname (et al. after six), “Title,” *Venue*, vol., no., pp., year, and DOI, or arXiv number, or for web pages the site, access date, and URL. Only cited sources are listed; each keeps its source ID in an HTML comment, so it can be traced to `sources.json`.
 - Researchers have `search_arxiv` besides Semantic Scholar, OpenAlex, and Brave, and `download_paper` fetches full text for any arXiv or open-access paper, so findings can come from methods and results sections rather than abstracts. When a source has no PDF link, or a publisher refuses the download or the page (HTTP 403, a bot check, a JavaScript-only page), agen1 looks the DOI up in OpenAlex and reads a legitimate open-access copy instead: a repository PDF, arXiv, or Europe PMC's full text. A PDF served as a web page is read as a PDF, and binary data is never saved as a source. After a Semantic Scholar 429, searches use OpenAlex for a while (60 s, doubling to 15 min) instead of collecting more 429s.
@@ -301,21 +379,22 @@ Every agent role sees only what its job needs, sized from the model's real conte
 
 | Agent | Job | What it sees |
 | --- | --- | --- |
-| Planner | plan the study: goal, key questions, success criteria, figures, assignments | topic, recalled memories, a summary of saved evidence, corrections, and in a refinement what failed |
+| Planner | plan the study: goal, key questions, success criteria, code or not, figures or not, the paper's sections, assignments | topic, recalled memories, a summary of saved evidence, corrections, and in a refinement what failed |
 | Researchers (parallel) | search, read, save source-linked notes | its assignment, its own conversation, its action log, recent shared notes and sources |
 | Reviewer | redirect or stop circling researchers | the study plan, each researcher's recent calls and outcomes, shared evidence |
 | Gap reviewer | send researchers after unanswered key questions | the study plan and every finding |
 | Extractor | pull findings from one source (direct research) | that one source |
 | Analysts (parallel) | condense notes that outgrow a window into cited digests | one slice of the notes each |
 | Scientist | propose testable hypotheses | every note, or analyst digests when they do not fit |
-| Lead engineer | plan the next 1–3 build tasks | hypotheses, recorded results, benchmark standings with hints, task reports, file list |
+| Lead engineer | keep the build's plan | hypotheses, recorded results, benchmark standings with hints, the plan with what each step still misses, reports, file list |
 | Engineers (one per task) | build, run, measure, report | its task, its hypothesis, the latest task reports, its own conversation |
 | Compactor | summarize an agent's oldest turns | the turns being compacted and the earlier summary |
+| Editor | choose the paper's sections, figures, and tables | the study plan, findings in brief, results, captions |
 | Writer | write the paper | the study plan, corrections, every note (or digests), hypotheses, measurements, results, figures and tables |
 | Code reviewer | find leakage, cached results, unfair baselines, and statistical mistakes in the experiment code | the hypotheses, recorded results, `benchmarks.json`, and the code, benchmark scripts first |
 | Fact-checker | check each cited or measured claim of the draft | a batch of claims, each with only its cited sources' notes and closest passages, or the experiment records |
 
-Engineers start each task with a fresh memory and hand back a report, so a multi-hour build is a chain of short, focused conversations rather than one that keeps growing. A failed task (looping, six failed steps in a row) is reported to the lead with its last error and actions, and the lead plans a smaller step with a different approach. Failures never end the build: it keeps fixing until build time runs out, pausing between attempts (15 s, doubling to 5 min) after more than `--max-restarts` failures in a row, so a model or server outage is not hammered.
+Engineers start each task with a fresh memory and hand back a report, so a multi-hour build is a chain of short, focused conversations rather than one that keeps growing. A failed task (looping, six failed steps in a row) is reported to the lead with its last error and actions, and the lead plans a smaller step with a different approach. Failures never end the build: it keeps fixing until build time runs out, pausing between attempts (15 s, doubling to 5 min) after more than `--max-restarts` failures in a row, so a model or server outage is not hammered. When the model server itself is down or restarting, every agent waits for it together (up to 15 minutes, at most a third of the time left) instead of losing its task.
 
 ## Context window and compaction
 
@@ -349,8 +428,9 @@ Engineers start each task with a fresh memory and hand back a report, so a multi
 | `hypotheses.json` | Hypotheses with experiment, baseline, metric, goal, citations |
 | `results.json` | Recorded verdicts with metrics and the benchmark standings at that moment |
 | `build.json` | Build summary: results, benchmarks, how the build ended, files |
-| `tasks.json` | Every engineer task: title, outcome, report, last actions |
-| `project/` | The code the engineer wrote (a git repository), with `paperfigs.py`, agen1's figure toolkit |
+| `workplan.json` | The build's plan: every step, its conditions, attempts, and state |
+| `tasks.json` | Every engineer task: title, outcome, report, the conditions checked, last actions |
+| `project/` | The code the engineer wrote (a git repository), with agen1's figure and statistics toolkits, `paperfigs.py` and `paperstats.py` |
 | `status.json` | Live status (phase, time left, workers, builder, benchmarks), then the final summary |
 | `summary.json` | Final metrics, schedule, rounds, tool usage, build results |
 | `activity.md` / `events.jsonl` | Human-readable and structured logs of every action, result, error, and intervention |
@@ -368,13 +448,16 @@ Known secrets (environment variables named `*API_KEY*`, `*TOKEN*`, `*SECRET*`, `
 | `agen1 run TOPIC [options]` | Start (or, with an existing `--run-dir`, resume) a session without the prompt |
 | `agen1 watch RUN_DIR` | Live dashboard; `Ctrl+C` leaves it, the run continues |
 | `agen1 status RUN_DIR [--json]` | One-shot view of a run |
-| `agen1 bench RUN_DIR [--only NAME] [--in-place] [--list]` | Run the benchmarks now |
+| `agen1 bench RUN_DIR [--only NAME] [--in-place] [--clean] [--check] [--list]` | Run the benchmarks now |
+| `agen1 bench --all [FOLDER] [--check] [--clean] [--max-seconds N] [--no-save]` | Run the benchmarks of every run |
+| `agen1 eval [--only ID] [--list] [--score RUN...] [--least SHARE] [-- OPTIONS]` | Run questions with known answers and score them, or score finished runs |
+| `agen1 browser [ADDRESS]` · `agen1 browser install` | Open agen1's own browser, or install it |
 | `agen1 feedback RUN_DIR [TEXT] [--clear]` · `agen1 feedback --always TEXT` | Correct a run's agents (or every run's), or list the corrections |
 | `agen1 memory search\|add\|list [TEXT]` | Inspect or seed long-term memory |
 | `agen1 add-material --run-dir DIR --proposal/--material FILE` | Import files into a stopped run |
 | `agen1 doctor` | Check keys, optional features, and model connectivity |
 
-Main `run` options: `--hours`/`--seconds`, `--research-time`, `--refine [FOCUS]` (with `--run-dir`), `--research-only`, `--hypothesis`, `--max-hypotheses`, `--command-timeout`, `--bench-interval`, `--base-url`, `--model`, `--workers`, `--llm-concurrency`, `--request-timeout`, `--stall-seconds`, `--max-restarts`, `--no-reasoning`, `--context-limit`, `--compact-at`, `--context-chars`, `--max-output-tokens`, `--max-tokens`, `--access full|restricted` (default full: research agents also get a shell, and file tools reach the whole computer), `--memory*`, `--verbose`, `--demo`. See `agen1 run --help`.
+Main `run` options: `--hours`/`--seconds`, `--research-time`, `--refine [FOCUS]` and `--write-only` (with `--run-dir`), `--build`, `--research-only`, `--browser auto|show|off`, `--hypothesis`, `--max-hypotheses`, `--command-timeout`, `--bench-interval`, `--base-url`, `--model`, `--workers`, `--llm-concurrency`, `--request-timeout`, `--stall-seconds`, `--max-restarts`, `--no-reasoning`, `--context-limit`, `--compact-at`, `--context-chars`, `--max-output-tokens`, `--max-tokens`, `--access full|restricted` (default full: research agents also get a shell, and file tools reach what the sandbox allows), `--sandbox auto|on|off`, `--allow-read PATH`, `--memory*`, `--verbose`, `--demo`. See `agen1 run --help`.
 
 Exit codes for `run`: `0` findings or results were recorded; `2` the session completed without any; `1` configuration or execution error. None certifies scientific quality.
 
@@ -399,4 +482,6 @@ python -m unittest discover -s tests -v
 
 The suite covers research, recovery, deadlines, materials, HTTP, and the build phase: time splitting, context-window detection and calibration, compaction (summarized or dropped), the cache-friendly request layout, analyst digests, the end-to-end demo build, the lead and engineer task loop, failed-task recovery, refusal to end the build early, automatic snapshot benchmarks with git checkpoints, benchmark parsing and statuses, background processes, path confinement, mem0 call shapes and failure handling, and the CLI commands. `tests/test_http.py` binds a local port, so it fails in sandboxes that forbid that.
 
-Modules: `engine.py` (scheduling and research), `writer.py` (the paper, its notice and appendix, and the fact-check), `engine_base.py` (shared prompts and helpers), `context.py` (conversations, compaction, analyst digests), `builder.py` (hypotheses, lead, and engineers), `build_tools.py` (the engineers' tools), `build_shared.py` (build prompts and helpers), `benchmarks.py` (manifest, runs, scoreboard), `processes.py` (commands and background jobs), `memory.py` (mem0), `tools.py` (research tools), `network.py` (model client and HTTP), `storage.py` (evidence and logs), `dashboard.py` (`status`/`watch`), `cli.py`. `demo.py` is a synthetic transport for offline demos and tests.
+`tests/test_browser.py` also drives the real browser when Electron is installed, and `tests/test_sandbox.py` the real sandbox where the computer has one; they skip that part otherwise, unless `AGEN1_TEST_ALL=1` is set, as in CI.
+
+Modules: `engine.py` (scheduling and research), `strategy.py` (what agen1 decides from the question, and planning by rule), `workplan.py` (the build's plan and the conditions of its steps), `criteria.py` (success criteria that test their hypothesis), `bench.py` (the `bench` command), `evaluate.py` (the `eval` command), `sandbox.py` (what agents' commands can reach), `standing.py` (kinds of sources), `paperstats.py` (the statistics toolkit copied into every project), `browser.py` and `browser_app/` (agen1's browser), `writer.py` (the paper, its notice and appendix, and the fact-check), `engine_base.py` (shared prompts and helpers), `context.py` (conversations, compaction, analyst digests), `builder.py` (hypotheses, lead, and engineers), `build_tools.py` (the engineers' tools), `build_shared.py` (build prompts and helpers), `benchmarks.py` (manifest, runs, scoreboard), `processes.py` (commands and background jobs), `memory.py` (mem0), `tools.py` (research tools), `network.py` (model client and HTTP), `storage.py` (evidence and logs), `dashboard.py` (`status`/`watch`), `cli.py`. `demo.py` is a synthetic transport for offline demos and tests.

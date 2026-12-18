@@ -77,6 +77,48 @@ class Base(unittest.IsolatedAsyncioTestCase):
         return await self.tools.execute('engineer-1', 'record_result', {'hypothesis': hypothesis, 'verdict': verdict, 'summary': summary, 'metrics': metrics})
 
 
+class BoundTests(Base):
+    """live6 reported that str.join overtakes += "at 64 characters"; 64 was the smallest size it tried."""
+    def sweep(self, sizes=(64, 128, 256, 512)):
+        (self.project / 'results').mkdir(exist_ok=True)
+        rows = [f'{s},{sweep},{x},{m},{300 + s + x * (3 if m == "plus" else 2)}.5' for sweep in ('total_chars', 'parts') for x in (sizes if sweep == 'total_chars' else (1, 2, 4, 8))
+                for m in ('plus', 'join') for s in range(5)]
+        (self.project / 'results' / 'raw.csv').write_text('run,sweep,size,strategy,ns\n' + '\n'.join(rows) + '\n')
+
+    async def test_an_answer_at_the_end_of_the_sweep_is_questioned_once_then_kept_as_a_bound(self):
+        self.sweep()
+        with self.assertRaisesRegex(ValueError, 'smallest total_chars tested .64 to 512'):
+            await self.record('inconclusive', {'crossover_total_chars': 64})
+        self.assertEqual(self.tools.results, [])
+        recorded = await self.record('inconclusive', {'crossover_total_chars': 64})
+        self.assertIn('as a bound, not a value', recorded['bound'])
+        self.assertEqual(self.tools.results[-1]['edges'][0]['edge'], 'low')
+
+    async def test_extending_the_range_or_stating_the_bound_is_accepted_at_once(self):
+        self.sweep()
+        await self.record('inconclusive', {'crossover_total_chars': 64}, 'join wins at or below 64 characters, the smallest size tested, in all five runs.')
+        self.sweep((8, 16, 32, 64, 128))
+        recorded = await self.record('inconclusive', {'crossover_total_chars': 64})
+        self.assertNotIn('bound', recorded)
+
+    def test_only_places_on_a_swept_axis_count(self):
+        self.sweep()
+        found = lambda **metrics: [(i['metric'], i['edge']) for i in integrity.edge_answers(self.project, metrics)]
+        self.assertEqual(found(crossover_total_chars=512, n_total=64, mean_chars=64), [('crossover_total_chars', 'high')])
+        self.assertEqual(found(crossover_parts=1), [], 'nothing lies below one part')
+        self.assertEqual(found(crossover_parts=8), [('crossover_parts', 'high')])
+        self.assertEqual(found(best_size=128, crossover_total_chars=90.5), [])
+
+    async def test_values_no_measurement_can_have_are_refused(self):
+        """The same run recorded join_mean_ns_at_64 = 0.0."""
+        (self.project / 'results').mkdir()
+        (self.project / 'results' / 'stats.json').write_text(json.dumps([0.0, 3.5, 12.25, 14.5, 1.0]))
+        for metrics in ({'join_mean_ns_at_64': 0.0}, {'p_value': 3.5}, {'speedup': 1.0, 'speedup_ci_low': 12.25, 'speedup_ci_high': 14.5}):
+            with self.subTest(metrics=metrics), self.assertRaisesRegex(ValueError, 'cannot be right'):
+                await self.record('inconclusive', metrics)
+        self.assertEqual(integrity.impossible({'time_saved_ms': 0, 'diff_ns': -4, 'latency_ci_low': -1, 'p_value': 0, 'speedup': 13, 'speedup_ci_low': 12.25, 'speedup_ci_high': 14.5}), [])
+
+
 class PreregistrationTests(Base):
     async def test_criteria_are_frozen_at_the_first_measurement(self):
         self.assertEqual(Registry(self.run_dir).load()['hypotheses'][0]['target'], 0.5)
@@ -196,6 +238,19 @@ class VerdictTests(Base):
         await self.measure(0.93)
         self.assertEqual((await self.record('supported', {'accuracy': 0.93}))['check'], 'registered criteria met')
 
+    async def test_borrowing_the_hypothesis_target_is_not_a_deviation(self):
+        """A live run's paper reported four relaxed targets that nobody had touched: the benchmarks never named one."""
+        registry = Registry(self.run_dir)
+        registry.register_hypotheses([{'id': 'H7', 'statement': 's', 'metric': 'x', 'goal': 'max', 'target': 1.05}])
+        plain = {'name': 'b', 'metric': 'x', 'goal': 'max', 'target': None, 'hypothesis': 'H7'}
+        for _ in range(2):
+            judged = registry.judged([plain])
+            self.assertEqual(judged[0]['target'], 1.05)
+            registry.register_benchmarks(judged, [{'name': 'b', 'value': 1.0}])
+        self.assertEqual(registry.load()['deviations'], [])
+        self.assertEqual(registry.judged([{**plain, 'target': 1.0}])[0]['target'], 1.05)
+        self.assertEqual(registry.load()['deviations'][0]['direction'], 'looser')
+
     async def test_renaming_the_metric_does_not_escape_the_criterion(self):
         await self.measure(0.7)
         (self.project / 'bench.py').write_text('import json\nprint(json.dumps({"acc_relaxed": 19 / 20}))\n')
@@ -297,6 +352,17 @@ class CodeReviewTests(Base):
         self.assertEqual(report['integrity']['code_review']['issues'], [])
         self.assertEqual(report['integrity']['preregistration']['hypotheses'][0]['id'], 'H1')
 
+
+    async def test_the_review_comes_before_anything_optional(self):
+        phase = BuildPhase(self.engine, self.tools)
+        phase.work_left, phase.plan = lambda: '', AsyncMock(side_effect=AssertionError('asked for more work before the review'))
+        self.assertTrue(await phase.replan())
+        self.assertIn('The test set is the first 200 training items.', phase.lead_note)
+
+    async def test_a_short_build_is_reviewed_early_too(self):
+        phase = BuildPhase(self.engine, self.tools)
+        phase.build_seconds, self.engine.phase_deadline = 900, time.monotonic() + 500
+        self.assertTrue(await phase.early_review())
 
     async def test_the_first_recorded_result_triggers_a_review_while_there_is_time(self):
         phase = BuildPhase(self.engine, self.tools)

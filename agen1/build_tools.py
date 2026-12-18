@@ -1,8 +1,14 @@
 """The engineers' tools in the build phase: shell, processes, files, benchmarks, recorded results,
 figures, and tables. Shell commands run with the OS user's full permissions."""
 from .build_shared import *  # noqa: F401,F403
+from . import criteria
 from .build_shared import (asyncio, csv, io, json, os, Path, re, shutil, time, integrity, refine, number, history,
                            Benchmarks, Processes, command_env, machine_summary, run_command, atomic_json)
+
+
+# A command that begins by sleeping this long or longer is waiting for something.
+SLEEP = re.compile(r"^\s*sleep\s+(\d+(?:\.\d+)?)([smh]?)\b")
+LONGEST_SLEEP = 10
 
 
 class BuildTools:
@@ -12,13 +18,18 @@ class BuildTools:
         self.engine, self.config, self.journal = engine, engine.config, engine.journal
         self.project = (self.config.run_dir / "project").resolve()
         self.project.mkdir(parents=True, exist_ok=True)
-        self.benchmarks = Benchmarks(self.config.run_dir, self.project, self.journal.clean)
-        try:
-            shutil.copyfile(Path(__file__).with_name("paperfigs.py"), self.project / "paperfigs.py")
-        except OSError as error:
-            self.journal.event("builder", "error", f"Could not copy paperfigs.py into the project: {error}")
-        self.processes = Processes(self.project, self.env)
+        self.sandbox = engine.tools.sandbox
+        self.benchmarks = Benchmarks(self.config.run_dir, self.project, self.journal.clean, self.sandbox)
+        for toolkit in integrity.TOOLKITS:
+            try:
+                shutil.copyfile(Path(__file__).with_name(toolkit), self.project / toolkit)
+            except OSError as error:
+                self.journal.event("builder", "error", f"Could not copy {toolkit} into the project: {error}")
+        self.processes = Processes(self.project, self.env, sandbox=self.sandbox)
         self.hypotheses = []
+        self.questioned = {}
+        # Answers at the end of the range tested that an engineer was already asked about.
+        self.edges_asked = set()
         self.results_path = self.config.run_dir / "results.json"
         try:
             self.results = json.loads(self.results_path.read_text(encoding="utf-8"))
@@ -43,12 +54,14 @@ class BuildTools:
     def env(self):
         return command_env(self.project, {"AGEN1_BASE_URL": self.config.base_url, "AGEN1_MODEL": self.config.model})
 
-    def path(self, value):
+    def path(self, value, write=False):
         if not isinstance(value, str) or not value.strip():
             raise ValueError("path must be a non-empty string")
         path = (self.project / os.path.expanduser(value)).resolve()
         if not self.config.full_access and not path.is_relative_to(self.project):
-            raise PermissionError("Path is outside the project directory; --full-access allows it")
+            raise PermissionError("Path is outside the project directory; --access full allows it")
+        if self.sandbox and (reason := self.sandbox.refusal(path, [self.project], write)):
+            raise PermissionError(reason)
         return path
 
     def rel(self, path):
@@ -64,6 +77,20 @@ class BuildTools:
     def untested(self):
         done = self.latest_results()
         return [h["id"] for h in self.hypotheses if h["id"] not in done]
+
+    def question(self, ids):
+        """Results a code review found invalid or biased: they count as open until recorded again."""
+        for hid in ids:
+            self.questioned[hid] = sum(r.get("hypothesis") == hid for r in self.results)
+
+    def doubted(self):
+        """Hypotheses whose result was questioned and not recorded again since."""
+        return [hid for hid, count in self.questioned.items() if sum(r.get("hypothesis") == hid for r in self.results) <= count]
+
+    def unsettled(self):
+        """Hypotheses that still need a result: untested, or questioned by a review."""
+        doubted = self.doubted()
+        return [h["id"] for h in self.hypotheses if h["id"] in doubted or h["id"] in self.untested()]
 
     def fingerprint(self):
         digest = hashlib.sha256()
@@ -102,9 +129,15 @@ class BuildTools:
         if not number(timeout) or timeout <= 0:
             raise ValueError("timeout must be a positive number of seconds")
         timeout = max(1, min(float(timeout), limit, self.engine.remaining()))
+        # Sleeping while a job runs costs a step each time, and repeating it ended tasks as loops.
+        if (pause := SLEEP.match(command)) and float(pause[1]) * {"m": 60, "h": 3600}.get(pause[2], 1) >= LONGEST_SLEEP and self.processes.growing():
+            raise ValueError(f"Do not sleep while a background process runs: use wait, which returns as soon as it ends or its log shows what you "
+                             f"need, e.g. {json.dumps({'tool': 'wait', 'args': {'name': next(iter(self.processes.growing())), 'seconds': 1800}})}")
         self.log_command(command)
-        result = await run_command(command, self.project, timeout, env=self.env())
+        result = await run_command(command, self.project, timeout, env=self.env(), sandbox=self.sandbox)
         result["output"] = self.journal.clean(result["output"])
+        if result["exit_code"] and self.sandbox and (hint := self.sandbox.hint(result["output"])):
+            result["message"] = hint
         if result["timed_out"]:
             result["message"] = f"Stopped after {timeout:.0f}s. Use start_process for long jobs and process_status to follow them."
         result["progress"] = result["exit_code"] == 0
@@ -115,6 +148,17 @@ class BuildTools:
             raise ValueError("command must be a non-empty string")
         self.log_command(command)
         return await self.processes.start(name, command)
+
+    async def wait(self, name=None, seconds=600, until=""):
+        if not number(seconds) or seconds <= 0:
+            raise ValueError("seconds must be a positive number")
+        # Keep enough of the build to use what the job produced.
+        most = max(1, self.engine.remaining() * .8)
+        result = await self.processes.wait(name or None, min(float(seconds), most), str(until or ""), self.engine.stop)
+        result["log_tail"] = self.journal.clean(result["log_tail"])
+        if result["running"] and seconds > most:
+            result["message"] = "Waiting stopped early to leave build time for the results; stop the job or use what it has saved so far."
+        return result
 
     def log_command(self, command):
         self.commands_path.parent.mkdir(parents=True, exist_ok=True)
@@ -149,7 +193,7 @@ class BuildTools:
             raise ValueError("content must be a string")
         if len(content) > 400_000:
             raise ValueError("A single file write is limited to 400000 characters; split the file")
-        target = self.path(path)
+        target = self.path(path, write=True)
         content = self.journal.clean(content)
         try:
             changed = target.read_text(encoding="utf-8") != content
@@ -212,15 +256,40 @@ class BuildTools:
         if root.is_file():
             return {"files": [self.rel(root)], "progress": False}
         files = walk(root, 301)
-        listing = [f"{self.rel(Path(p))} ({os.path.getsize(p)} B)" for p in files[:300] if os.path.exists(p)]
+        listing = [f"{self.rel(Path(p))} ({os.path.getsize(p)} B)" for p in files[:300] if os.path.exists(p) and not (self.sandbox and self.sandbox.refusal(p))]
         return {"files": listing, "truncated": len(files) > 300, "progress": False}
 
     async def run_benchmarks(self, names=None):
         if names is not None and (not isinstance(names, list) or not all(isinstance(n, str) for n in names)):
             raise ValueError("names must be a list of benchmark names")
-        run = await self.benchmarks.run("builder", names or None, timeout_cap=max(1, self.engine.remaining()))
+        run = await self.benchmarks.run("builder", names or None, timeout_cap=max(1, self.engine.remaining()), busy=list(self.processes.growing()))
         self.journal.event("benchmarks", "run", summarize(run), results=run.get("results"))
-        return {**brief_run(run), "progress": bool(run.get("results"))}
+        gaps = self.benchmarks.coverage(self.hypotheses) if run.get("results") else {}
+        return {**brief_run(run), **({"hypotheses_without_a_benchmark": gaps} if gaps else {}), "progress": bool(run.get("results"))}
+
+    async def amend_criterion(self, hypothesis, goal, target, if_true, if_false, reason):
+        """Correct a criterion that cannot test its statement, in the open: a new revision that needs a fresh result."""
+        index = next((i for i, h in enumerate(self.hypotheses) if h["id"].lower() == str(hypothesis).strip().lower()), None)
+        if index is None:
+            raise ValueError(f"hypothesis must be one of {', '.join(h['id'] for h in self.hypotheses)}")
+        old = self.hypotheses[index]
+        new = criteria.amendment(old, str(goal).strip().lower(), target, if_true, if_false, self.journal.clean(str(reason)))
+        measured = any(r.get("hypothesis") == old["id"] for r in self.results) or any(
+            r.get("hypothesis") == old["id"] and r.get("value") is not None for r in history(self.config.run_dir))
+        self.hypotheses[index] = new
+        path = self.config.run_dir / "hypotheses.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {"topic": self.config.topic}
+        atomic_json(path, {**data, "hypotheses": self.hypotheses})
+        registry = self.benchmarks.registry
+        registry.register_hypotheses(self.hypotheses)
+        registry.record_amendment(old, new, measured)
+        self.journal.event("builder", "deviation", f"{new['id']}'s criterion amended to {new['metric']} {'at most' if new['goal'] == 'min' else 'at least'} "
+                           f"{new['target']:g}: {new['amended']['reason'][:300]}", hypothesis=new)
+        return {"amended": new["id"], "revision": new["revision"], "criterion": {k: new[k] for k in ("metric", "goal", "target")}, "progress": True,
+                "message": f"Update the goal and target of its benchmark in benchmarks.json to match, run the experiment again, and record a new result for {new['id']}."}
 
     async def record_result(self, hypothesis, verdict, summary, metrics=None):
         by_id = {h["id"].lower(): h for h in self.hypotheses}
@@ -246,6 +315,17 @@ class BuildTools:
                              "logs. Files typed with write_file, and numbers written out in shell commands or code, do not count. Run the analysis so "
                              "that it saves these numbers (for example python analyze.py > results/analysis.txt), then record them exactly as saved; "
                              "name a percentage metric with _pct, and a difference or ratio of other recorded metrics with gain, delta, ratio, or speedup.")
+        if wrong := integrity.impossible(metrics):
+            raise ValueError(f"These metrics cannot be right: {'; '.join(wrong[:6])}. A value that could not be computed is left out or recorded as null, never as a number. "
+                             "Fix the analysis, run it again, and record what it then saves.")
+        edges = await asyncio.to_thread(integrity.edge_answers, self.project, metrics)
+        asked = {(chosen["id"], item["metric"], item["value"]) for item in edges}
+        if edges and not asked <= self.edges_asked and not integrity.BOUND.search(summary) and self.engine.remaining() > 60:
+            self.edges_asked |= asked
+            raise ValueError("The answer lies at the end of the range tested, so the true value may lie beyond it: " + "; ".join(integrity.edge_line(i) for i in edges[:4])
+                             + ". Test values beyond that end, run the analysis again, and record the new value. If the range cannot be extended, or the point was never "
+                             "reached, say so in the summary as a bound ('at or below 64, the smallest size tested'; 'not reached up to 4096') and record again: "
+                             "a criterion that the bound does not establish makes the result inconclusive.")
         check = integrity.assess(chosen, self.benchmarks.registry.load(), history(self.config.run_dir), metrics)
         flat = [item for item in await asyncio.to_thread(integrity.flat_outcomes, self.project, [*metrics, chosen.get("metric")])
                 if item["column"].lower() in {str(k).lower() for k in metrics} | {str(chosen.get("metric")).lower()} or not metrics]
@@ -256,7 +336,8 @@ class BuildTools:
         record = {"hypothesis": chosen["id"], "revision": chosen.get("revision", 1), "statement": chosen["statement"], "verdict": verdict,
                   "summary": integrity.mark_unverified(summary, unverified), "metrics": metrics, "provenance": provenance, "time": now(), "check": check,
                   # The benchmark standings at this moment, so the claim can be checked against measurements.
-                  "benchmarks": self.benchmarks.summary()} | ({"unverified": unverified} if unverified else {}) | ({"flat_outcomes": flat} if flat else {})
+                  "benchmarks": self.benchmarks.summary()} | ({"unverified": unverified} if unverified else {}) | ({"flat_outcomes": flat} if flat else {}) \
+                 | ({"edges": edges} if edges else {})
         self.journal.event("builder", "result", f"{chosen['id']} {verdict}: {record['summary'][:300]}", result=record)
         self.results.append(record)
         atomic_json(self.results_path, self.results)
@@ -264,11 +345,18 @@ class BuildTools:
             f"Experiment result for hypothesis '{chosen['statement'][:300]}' (topic: {self.config.topic[:200]}): {verdict}. "
             f"{record['summary'][:1500]} Metrics: {json.dumps(metrics)[:500]}", "result",
             topic=self.config.topic[:200], run=self.config.run_dir.name, verdict=verdict)
+        try:
+            gap = self.benchmarks.coverage([chosen]).get(chosen["id"])
+        except ValueError:
+            gap = None
         return ({"recorded": True, "untested": self.untested(), "check": integrity.check_text(check), "progress": True}
+                | ({"no_benchmark": f"Nothing re-runs this result yet: {gap}. Before you finish, add one to {MANIFEST} with \"hypothesis\": \"{chosen['id']}\" whose command runs the "
+                                    f"experiment itself, small enough for a minute, and prints {chosen.get('metric') or 'its metric'}; a count of rows or files measures nothing."} if gap else {})
                 | ({"unverified": f"Nothing measured contains {', '.join(unverified)} from your summary; they are marked (unverified). "
                                   "Record again with the numbers as the outputs give them."} if unverified else {})
                 | ({"warning": "An outcome of this result never varies: " + "; ".join(integrity.flat_line(i) for i in flat[:4])
-                               + ". A comparison on it tests nothing; the paper will say so."} if flat else {}))
+                               + ". A comparison on it tests nothing; the paper will say so."} if flat else {})
+                | ({"bound": "The paper will report this as a bound, not a value: " + "; ".join(integrity.edge_line(i) for i in edges[:4])} if edges else {}))
 
     def setup_text(self):
         """What the experiment was planned with: numbers here describe the setup, not outcomes."""

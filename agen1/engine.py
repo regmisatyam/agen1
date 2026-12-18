@@ -1,7 +1,25 @@
 from .engine_base import *  # noqa: F401,F403
 from .engine_base import (asyncio, json, re, time, traceback, Counter, refine, fmt, history, number, line_chart,
                           atomic_json, brief_result, machine_summary, check_claims, check_text, issue_line, reproduction_text)
+from pathlib import Path
+import shutil
+
+from .benchmarks import now
+from .network import HTTPError
+from .standing import STRONG, kind, weak_kinds
+from .strategy import DECISIONS, announcement, build_minutes, normalize_strategy, rule_assignments, rule_study, too_long
 from .writer import PaperWriter
+
+
+# A model server that cannot be reached or is still starting, rather than one that refused a request.
+OUTAGE = re.compile(r"Connection failed to (?!.*TimeoutError)|HTTP 50[234]\b")
+# Seconds left for building below which unread sources no longer hold it up, and the build time one hypothesis needs.
+SHORT_BUILD, PER_HYPOTHESIS = 900, 150
+# Longest wait for it to come back.
+OUTAGE_WAIT = 900
+# Most sources a direct round reads.
+READ_LIMIT = 20
+RETRY_MARK = "\n\nSecond attempt."
 
 
 class Engine(PaperWriter):
@@ -18,6 +36,8 @@ class Engine(PaperWriter):
         # Session layout: research, then build, then the writing reserve. Research that
         # finishes early leaves its unused time to the build phase.
         self.build_deadline = self.deadline - self.reserve
+        # Whether this run writes and runs code: the user's choice, or the study plan's (see strategy.py).
+        self.building = config.build
         self.research_end = min(self.build_deadline, self.started + config.research_seconds()) if config.build else self.build_deadline
         # The end of whichever work phase is running; remaining() and every model call obey it.
         self.phase_deadline = self.research_end
@@ -26,6 +46,8 @@ class Engine(PaperWriter):
         self.phase_started = {}
         self.build_report = None
         self.build_phase = None
+        # Why the scientist found no experiment worth running, when agen1 may decide that.
+        self.declined = ""
         self.recalled = []
         self.notes_at_start = len(store.state["notes"])
         # A simplified restart halves what each request carries (see context_chars).
@@ -44,6 +66,9 @@ class Engine(PaperWriter):
         # A refinement iteration: what the earlier iteration did not achieve (see refine.py).
         self.refinement = None
         self.verification = None
+        self.server_down, self.outage_lock = False, asyncio.Lock()
+        # Set when agents finished their assignments, so a direct round only reads what they left.
+        self.reading_only = False
         self.feedback_seen = None
         self.feedback = {"run": [], "standing": []}
 
@@ -119,6 +144,48 @@ class Engine(PaperWriter):
         return self.stop.is_set() or self.remaining() <= 0 or self.budget_exhausted
 
     async def bounded_chat(self, agent, messages, final=False, structured=False, tools=None):
+        """request_chat, waiting out a model server that went away: a server that restarts or
+        loads a model would otherwise cost every agent its task."""
+        try:
+            return await self.request_chat(agent, messages, final, structured, tools)
+        except HTTPError as error:
+            if not (error.retryable and OUTAGE.search(str(error))) or not await self.server_returns(error, final):
+                raise
+        return await self.request_chat(agent, messages, final, structured, tools)
+
+    async def server_returns(self, error, final):
+        """Wait until the model server answers again, at most OUTAGE_WAIT seconds and a third of the
+        time left. Agents that hit the same outage share one wait."""
+        async with self.outage_lock:
+            started, limit, delay = time.monotonic(), min(OUTAGE_WAIT, self.remaining(final) / 3), 5
+            if limit < 1:
+                return False
+            self.server_down = True
+            self.journal.event("coordinator", "outage", f"The model server is not answering ({error}); waiting up to {limit:.0f}s for it")
+            try:
+                while (left := limit - (time.monotonic() - started)) > 0 and (final or not self.stop.is_set()):
+                    try:
+                        await self.llm.http.json(self.config.base_url.rstrip("/") + "/models", headers=self.llm.headers(), timeout=max(1, min(10, left)))
+                    except HTTPError as probe:
+                        # Any answer but an outage, such as 404 for this path, means it is back.
+                        if not OUTAGE.search(str(probe)) and "exceeded" not in str(probe):
+                            break
+                        try:
+                            await asyncio.wait_for(self.stop.wait(), timeout=min(delay, max(.1, left)))
+                        except TimeoutError:
+                            pass
+                        delay = min(60, delay * 2)
+                        continue
+                    break
+                else:
+                    self.journal.event("coordinator", "outage", "The model server did not come back in time")
+                    return False
+            finally:
+                self.server_down = False
+            self.journal.event("coordinator", "recovery", f"The model server is answering again after {time.monotonic() - started:.0f}s")
+            return True
+
+    async def request_chat(self, agent, messages, final=False, structured=False, tools=None):
         """A model call bounded by the phase deadline and the stop signal. structured: the
         reply must be complete JSON, so a reply cut off at the output limit is regenerated.
         tools: the reply is one of these tool calls (see LLM.chat)."""
@@ -150,7 +217,21 @@ class Engine(PaperWriter):
         except (OSError, ValueError):
             return {}
         study = normalize_study(saved) if isinstance(saved, dict) else {}
-        return fit_to_build(study)[0] if self.config.build and study.get("goal") else study
+        if not study.get("goal"):
+            return study
+        if self.config.decide and isinstance(saved.get("strategy"), dict):
+            study["strategy"] = normalize_strategy(saved["strategy"], study, self.config, self.has_experiments())
+            self.building = study["strategy"]["needs_code"]
+        return fit_to_build(study)[0] if self.building else study
+
+    def may_decline_code(self):
+        """Whether agen1 decides about writing code: the user did not, and no experiments are under way."""
+        config = self.config
+        return config.decide and config.build and not config.must_build and not config.hypotheses and not self.has_experiments()
+
+    def has_experiments(self):
+        """An earlier session of this run already formed hypotheses or wrote code."""
+        return any((self.config.run_dir / name).exists() for name in ("hypotheses.json", "results.json"))
 
     def saved_assignments(self):
         """A previous session's topic-specific plan beats the generic defaults."""
@@ -161,58 +242,142 @@ class Engine(PaperWriter):
         valid = isinstance(saved, list) and len(saved) == self.config.workers and all(isinstance(task, str) and task.strip() for task in saved)
         return saved if valid else []
 
-    async def plan(self):
-        defaults = [
-            "Find primary research papers and define the central research questions.",
-            "Investigate methods, conflicting evidence, limitations, and reproducibility.",
-            "Find recent developments, compare approaches, and identify open questions.",
-        ]
-        tasks = [defaults[i % len(defaults)] for i in range(self.config.workers)]
-        try:
+    def planning_request(self):
+        """The planner's question: the topic, what this computer and session allow, and what is known so far."""
+        config, guidance = self.config, self.guidance(6000)
+        if not config.build:
+            building = "This study is literature research only: no code will be run." + (" Set needs_code to false." if config.decide else "")
+        elif config.decide and not config.must_build:
+            building = (f"Engineers can write and run code on this computer ({machine_summary()}) if the question needs it; whether it does is your decision. "
+                        f"They would have about {build_minutes(config)} minutes in all to install what is needed, write the code, run every trial, and analyze it. If no "
+                        "experiment can give a trustworthy answer in that time, set needs_code to false, say so in code_reason, and answer from published evidence. "
+                        + ("The user gave hypotheses to test, so it does. " if config.hypotheses else "")
+                        + "When code is needed, plan research that finds the methods, baselines, datasets, metrics, and reference implementations "
+                        "the engineers can use; when it is not, plan research that answers the question from published evidence.")
+        else:
             building = ("After research, engineers will build and run code to test hypotheses drawn from the findings, so plan research that finds "
                         "methods, baselines, datasets, metrics, and reference implementations they can use. The study therefore runs experiments: "
                         "study_type must not be survey or theory, and the scope must not put writing or running code (simulations included) "
-                        "out of scope." if self.config.build
-                        else "This study is literature research only: no code will be run.")
-            guidance = self.guidance(6000)
-            response = await self.bounded_chat("planner", [{"role": "system", "content": PLANNER},
-                {"role": "user", "content": f"Topic: {self.config.topic}\nWorkers: {self.config.workers}\nResearch seconds: {self.remaining():.0f}\nReserve {self.reserve:.0f}s for final synthesis.\n{building}\n{FIGURE_GUIDE}"
-                 + (f"\n{guidance}" if guidance else "")
-                 + (f"\nLong-term memory from earlier runs (unverified leads, not evidence): {json.dumps(self.recalled)[:4000]}" if self.recalled else "")
-                 + f"\nExisting evidence: {json.dumps(self.store.evidence(8000))}"}], structured=True)
-            data = extract_json(response)
-            study = normalize_study(data)
-            if self.config.build and study.get("goal"):
-                study, changed = fit_to_build(study)
-                if changed:
-                    self.journal.event("planner", "recovery", "The plan ruled out running code although this run builds and runs experiments: "
-                                       + "; ".join(changed))
-            if study.get("goal"):
-                self.study = study
-            questions = {q["id"]: q["question"] for q in self.study.get("questions", [])}
-            proposed = data.get("assignments")
-            proposed = [planned_assignment(item, questions) for item in proposed] if isinstance(proposed, list) else []
-            proposed = [task for task in proposed if task]
-            if not proposed:
-                raise ValueError("Planner returned no usable assignments")
-            if len(proposed) != self.config.workers:
-                self.journal.event("planner", "recovery", f"Planner returned {len(proposed)} assignments for {self.config.workers} workers; sharing them out")
-            tasks = [t[:4000] for t in share_assignments(proposed, tasks)]
-        except Exception as e:
-            saved = self.saved_assignments()
-            tasks = saved or tasks
-            self.journal.event("planner", "recovery", f"Using {'saved' if saved else 'default'} research assignments: {type(e).__name__}: {e}")
+                        "out of scope.")
+        if config.build:
+            building += (" The assignments are for researchers who read: engineers run every experiment after the research, where the engine checks the measurements. "
+                         "Never assign building, running, or timing anything. For a question only a measurement can answer, assign finding what is published "
+                         "about it: numbers to compare with, methods, and known pitfalls.")
+        return (f"Topic: {config.topic}\nWorkers: {config.workers}\nSession seconds: {config.hours * 3600:.0f}\nResearch seconds: {self.remaining():.0f}\n"
+                f"Reserve {self.reserve:.0f}s for final synthesis.\n{building}\n{FIGURE_GUIDE}"
+                + (f"\n{guidance}" if guidance else "")
+                + (f"\nLong-term memory from earlier runs (unverified leads, not evidence): {json.dumps(self.recalled)[:4000]}" if self.recalled else "")
+                + f"\nExisting evidence: {json.dumps(self.store.evidence(8000))}")
+
+    def adopt_plan(self, data):
+        """Use a planner reply: the study, the decisions about it, and one assignment per worker."""
+        study = normalize_study(data)
+        if self.config.decide:
+            for key, value in rule_study(self.config.topic, key_terms(self.config.topic), self.config).items():
+                # study_type stays missing when the planner gave none: it is evidence for the decision on code.
+                if key != "study_type":
+                    study.setdefault(key, value)
+            study["strategy"] = normalize_strategy(data, study, self.config, self.has_experiments())
+        building = study["strategy"]["needs_code"] if "strategy" in study else self.config.build
+        if building and study.get("goal"):
+            study, changed = fit_to_build(study)
+            if changed:
+                self.journal.event("planner", "recovery", "The plan ruled out running code although this run builds and runs experiments: "
+                                   + "; ".join(changed))
+        proposed, questions = data.get("assignments"), {q["id"]: q["question"] for q in study.get("questions", [])}
+        proposed = [planned_assignment(item, questions) for item in proposed] if isinstance(proposed, list) else []
+        proposed = [task for task in proposed if task]
+        if not proposed:
+            raise ValueError("Planner returned no usable assignments")
+        if study.get("goal"):
+            self.study = study
+        if len(proposed) != self.config.workers:
+            self.journal.event("planner", "recovery", f"Planner returned {len(proposed)} assignments for {self.config.workers} workers; sharing them out")
+        terms = key_terms(self.config.topic)
+        spare = rule_assignments(self.study if self.study.get("questions") else rule_study(self.config.topic, terms, self.config), terms, self.config.workers)
+        return [t[:4000] for t in share_assignments(proposed, spare)]
+
+    def plan_by_rule(self, error):
+        """The plan when the planner cannot give one: an earlier session's, or one made from the question itself."""
+        saved, terms = self.saved_assignments(), key_terms(self.config.topic)
+        if not self.study.get("goal"):
+            study = rule_study(self.config.topic, terms, self.config)
+            if self.config.decide:
+                study["strategy"] = normalize_strategy({}, study, self.config, self.has_experiments())
+            self.study = study
+        self.journal.event("planner", "recovery", f"Using {'saved research assignments' if saved else 'a plan made from the question by rule'}: "
+                           f"{type(error).__name__}: {error}")
+        return saved or rule_assignments(self.study, terms, self.config.workers)
+
+    async def plan(self):
+        """Work out what the question needs: the goal, the key questions, whether to write code, what
+        the paper contains, and who researches what. An unusable reply is asked for once more, naming
+        what was wrong with it; then the plan is made by rule."""
+        system, request = PLANNER + (DECISIONS if self.config.decide else ""), self.planning_request()
+        tasks, problem = None, ""
+        for attempt in range(2):
+            try:
+                response = await self.bounded_chat("planner", [{"role": "system", "content": system}, {"role": "user", "content": request
+                    + (f"\n\nYour previous reply could not be used: {problem}. Return the complete JSON object, shorter if needed." if problem else "")}], structured=True)
+                data = extract_json(response)
+                if not attempt and self.may_decline_code() and data.get("needs_code") is not False and (why := too_long(data, self.config)):
+                    # The whole plan depends on this, so the planner revises it rather than the engine one key.
+                    raise ValueError(f"{why}. Either plan a smaller experiment that fits and still answers the question, or set needs_code to false "
+                                     "and plan to answer from published evidence")
+                tasks = self.adopt_plan(data)
+                break
+            except (ValueError, TypeError, AttributeError, KeyError) as e:
+                problem = f"{type(e).__name__}: {e}"[:300]
+                if attempt or self.halted():
+                    tasks = self.plan_by_rule(e)
+                    break
+                self.journal.event("planner", "retry", f"The plan could not be used ({problem}); asking again")
+            except Exception as e:
+                # A server or deadline failure: the same request would fail again.
+                tasks = self.plan_by_rule(e)
+                break
+        self.apply_strategy()
         atomic_json(self.config.run_dir / "plan.json", {"topic": self.config.topic, **self.study, "assignments": tasks,
                                                        "hours": self.config.hours, "synthesis_reserve_seconds": self.reserve})
         if self.study.get("goal"):
             self.journal.event("planner", "plan", f"Goal: {self.study['goal'][:300]}" + "".join(f" | {q['id']}: {q['question'][:160]}" for q in self.study.get("questions", [])),
                                study=self.study)
+        if strategy := self.study.get("strategy"):
+            self.journal.event("planner", "decision", announcement(strategy), strategy=strategy, schedule=self.schedule())
         self.journal.event("planner", "plan", "Research assignments and writing budget saved", assignments=tasks)
         return tasks
+
+    @property
+    def strategy(self):
+        return self.study.get("strategy") or {}
+
+    @property
+    def wants_figures(self):
+        """Whether the paper should have figures: agen1's decision, yes when it made none."""
+        return self.strategy.get("needs_figures", True)
+
+    def apply_strategy(self):
+        """Fit the session to the decisions: all of it for research when no code is written, and the
+        planned share when the user left the split to agen1."""
+        if not self.strategy:
+            return
+        self.building = self.strategy["needs_code"]
+        total = self.config.hours * 3600
+        if not self.building:
+            self.research_end = self.build_deadline
+        elif self.config.research_time.strip().lower() == "auto" and (share := self.strategy.get("research_share")):
+            self.research_end = min(self.build_deadline, self.started + share * total)
+        else:
+            self.research_end = min(self.build_deadline, self.started + self.config.research_seconds())
+        if self.phase in ("starting", "research"):
+            self.phase_deadline = self.research_end
 
     async def perform(self, state, action, history):
         """Run one tool call, setting state.stopped when the worker should end."""
         fingerprint = json.dumps(action, sort_keys=True)
+        if action["tool"] in BROWSER_TOOLS:
+            # Scrolling on, or the next "next page", is the same call on another page.
+            fingerprint += f" on {self.tools.tabs.get(state.name)}"
         state.recent.append(fingerprint)
         state.recent = state.recent[-6:]
         if state.recent.count(fingerprint) >= 3:
@@ -249,13 +414,34 @@ class Engine(PaperWriter):
         if result.get("progress"):
             state.last_progress = time.monotonic()
         if result.get("finished"):
-            state.stopped = result.get("reason", "Complete")
+            if (weak := self.weakly_supported(state)) and self.remaining() > max(60, .05 * self.config.hours * 3600):
+                state.asked_for_stronger = True
+                history[-1]["content"] = weak
+                self.journal.event("supervisor", "intervention", f"{state.name} is asked for {'stronger sources' if any(n.get('agent') == state.name for n in self.store.state['notes']) else 'its findings'} before it finishes")
+            else:
+                state.stopped = result.get("reason", "Complete")
         elif state.idle >= 8:
             state.failed = True
             state.stopped = "Eight actions without new evidence or findings"
         elif state.since_note >= NOTE_LIMIT:
             state.failed = True
             state.stopped = f"No findings saved in {NOTE_LIMIT} actions"
+
+    def weakly_supported(self, state):
+        """What a researcher is told once when it finishes with no finding, or with most of them resting
+        only on blogs, forums, and the like; else ""."""
+        sources = self.store.state["sources"]
+        own = [n for n in self.store.state["notes"] if n.get("agent") == state.name]
+        weak = [n for n in own if weak_kinds(n["citations"], sources)]
+        if not own and not state.asked_for_stronger:
+            return ("Not finished yet: you saved no finding, and only saved notes reach the paper. Save what your sources say about the assignment with note, also when they say "
+                    "that something is unknown or disputed, then call finish again. If no source says anything about it, call finish and say what you searched for.")
+        if state.asked_for_stronger or not weak or 2 * len(weak) < len(own):
+            return ""
+        return (f"Not finished yet: {len(weak)} of your {len(own)} findings rest only on blogs, forums, or other websites, such as: "
+                + " | ".join(n["text"][:200] for n in weak[:3]) + ". Look for the sources behind the most important ones: papers (search_papers, search_arxiv), official documentation, "
+                "specifications, source code, or the original measurements. Note what they say, also when they contradict a finding, then call finish again. If there is nothing "
+                "stronger, call finish and say so.")
 
     def format_failure(self, state):
         """Count an unusable reply. From the second in a row, requests skip reasoning (which is
@@ -301,10 +487,13 @@ class Engine(PaperWriter):
                     break
                 state.steps += 1
                 guidance = self.guidance()
-                system = (TOOL_HELP + (f"Also available:\n{RECALL_HELP}" if self.memory.enabled else "")
+                system = (TOOL_HELP + (f"Also available:\n{extra}" if (extra := (BROWSER_HELP if self.tools.can_browse else "") + (RECALL_HELP if self.memory.enabled else "")) else "")
                           + (f"\n{guidance}\nYour assignment serves this goal: when a source bears on another key question, note it too.\n" if guidance else "")
+                          + ("\nEngineers build and run the experiments after the research, and only their measurements count. Do not run the experiment yourself, "
+                             "whatever your assignment says: find what is published about it.\n" if self.building else "")
                           + f"\nYour assignment: {state.task}\nTopic: {self.config.topic}\n"
-                          f"Shell enabled: {self.config.allow_shell}. Full file access: {self.config.full_access}.{self.recovery_hint}")
+                          f"Shell enabled: {self.config.allow_shell}. Full file access: {self.config.full_access}"
+                          f"{' (except private folders; the shell writes only in your workspace)' if self.tools.sandbox else ''}.{self.recovery_hint}")
                 status = (f"Research time remaining: {self.remaining():.0f}s.\n{self.action_log(state)}"
                           f"Shared evidence:\n{json.dumps(self.evidence_view(self.context_chars // 5))}\n\n{NEXT_ACTION}")
                 messages = await self.context.prepare(state.name, conversation, system, status, f"literature researcher; assignment: {state.task}")
@@ -372,6 +561,9 @@ class Engine(PaperWriter):
         while not self.stop.is_set() and any(s.active for s in self.workers.values()):
             await asyncio.sleep(self.config.supervisor_interval)
             for name, state in self.workers.items():
+                # Waiting for the model server is not a stall.
+                if self.server_down:
+                    state.last_progress = time.monotonic()
                 if state.active and time.monotonic() - state.last_progress > self.config.stall_seconds:
                     state.stopped = "No new evidence within the configured stall window"
                     state.failed = True
@@ -385,7 +577,7 @@ class Engine(PaperWriter):
         status = {"phase": self.phase, "topic": self.config.topic, "elapsed_seconds": round(now - self.started),
                   "remaining_seconds": round(self.remaining()), "session_remaining_seconds": round(max(0, self.deadline - now)),
                   "research_ends_in_seconds": round(max(0, self.research_end - now)), "build_ends_in_seconds": round(max(0, self.build_deadline - now)),
-                  "build_enabled": self.config.build, "tokens": self.llm.tokens, "sources": len(self.store.state["sources"]),
+                  "build_enabled": self.building, "tokens": self.llm.tokens, "sources": len(self.store.state["sources"]),
                   "notes": len(self.store.state["notes"]), "memory": self.memory.description, "context": self.context.status(),
                   "workers": {k: {"steps": v.steps, "active": v.active, "errors": v.errors, "idle": v.idle, "reason": v.stopped} for k, v in self.workers.items()}}
         if self.build_phase is not None:
@@ -462,10 +654,12 @@ class Engine(PaperWriter):
         """Build search queries without the model, skipping any already tried."""
         core = key_terms(self.config.topic)
         short = " ".join(core[:6])
-        queries = [" ".join(core), f"{short} benchmark evaluation", f"{short} limitations", f"{short} survey review"]
-        # Assignments can omit the subject, so anchor every query to the topic.
-        queries += [" ".join(dict.fromkeys(core[:4] + key_terms(assignment, 8))) for assignment in assignments]
-        fresh =[query for query in dict.fromkeys(queries) if query and query not in self.direct_seen]
+        queries = [" ".join(core), f"{short} {'benchmark evaluation' if self.building else 'evidence comparison'}", f"{short} limitations", f"{short} survey review"]
+        # The study's questions say best what to look for; assignments also name tools and steps.
+        # Either can omit the subject, so anchor every query to the topic.
+        asked = [q["question"] for q in self.study.get("questions", [])] or assignments
+        queries += [" ".join(dict.fromkeys(core[:4] + key_terms(text, 8))) for text in asked]
+        fresh = [query for query in dict.fromkeys(queries) if query and query not in self.direct_seen]
         self.direct_seen.update(fresh)
         return fresh
 
@@ -519,13 +713,27 @@ class Engine(PaperWriter):
         unread = [s for s in self.store.state["sources"].values() if s["id"] not in read and s.get("provider") != "user"]
         return sorted(unread, key=lambda s: READING_ORDER.get(s.get("evidence_type"), 4))
 
+    def worth_reading(self):
+        """The unread sources that bear on the question, papers, documentation, and other primary sources
+        before blogs and forums, and the most relevant first within each kind of evidence, at most
+        READ_LIMIT. Reading every search hit used to take most of a research phase."""
+        unread = self.unread_sources()
+        terms = {term.lower() for text in [self.config.topic, *(q["question"] for q in self.study.get("questions", []))] for term in key_terms(text, 20)}
+
+        def relevance(source):
+            words = set(re.findall(r"[a-z0-9][a-z0-9+#.-]*", f"{source.get('title', '')} {source.get('text', '')[:20_000]}".lower()))
+            return len(terms & words)
+        scored = [(relevance(s), s) for s in unread]
+        kept = sorted((item for item in scored if item[0]), key=lambda item: (kind(item[1]) not in STRONG, READING_ORDER.get(item[1].get("evidence_type"), 4), -item[0]))
+        return [source for _, source in kept[:READ_LIMIT]]
+
     async def direct_steps(self, assignments):
-        for query in self.direct_queries(assignments):
+        for query in () if self.reading_only else self.direct_queries(assignments):
             for tool in ("search_web", "search_papers"):
                 if self.halted():
                     return
                 await self.direct_tool(tool, {"query": query})
-        for source in self.unread_sources():
+        for source in self.worth_reading():
             if self.halted():
                 return
             if source.get("evidence_type") == "search_snippet" and source.get("url"):
@@ -556,8 +764,11 @@ class Engine(PaperWriter):
             return f"{', '.join(failed)} failed"
         if not self.has_model_findings():
             return "no model-read findings recorded"
-        unread = len(self.unread_sources())
-        return f"{unread} retrieved sources are still unread" if unread else ""
+        if self.config.decide and self.building and self.build_deadline - time.monotonic() < SHORT_BUILD:
+            # What is left on the reading pile is worth less than the time it would take from the experiment.
+            return ""
+        unread = len(self.worth_reading())
+        return f"{unread} relevant retrieved sources are still unread" if unread else ""
 
     async def pause(self, seconds):
         try:
@@ -589,19 +800,38 @@ class Engine(PaperWriter):
                 self.journal.event("coordinator", "recovery", f"Restart limit reached with {reason}")
                 return
             failed = [] if method == "direct" else [state for state in self.workers.values() if state.failed]
-            pending = [state.task for state in failed] or assignments
+            pending = [self.retry_assignment(state) for state in failed] or assignments
             restarts += 1
             # When agents finished cleanly, the only work left is reading what they retrieved.
             retry_agents = failed or not self.has_model_findings()
             method = "agents-simplified" if retry_agents and restarts % 2 else "direct"
+            self.reading_only = not retry_agents
             if method == "agents-simplified":
                 errors = "; ".join(sorted({state.last_error for state in failed if state.last_error}))
-                self.llm.disable_thinking = True
-                self.context_scale /= 2
+                # Smaller requests without reasoning help a model whose replies were unusable or too
+                # slow. An agent that only found nothing needs a different route, not less context.
+                if not failed or any(state.last_error for state in failed):
+                    self.llm.disable_thinking = True
+                    self.context_scale = max(.25, self.context_scale / 2)
                 self.recovery_hint = "\nAn earlier attempt failed" + (f" with: {errors[:500]}" if errors else "") + ". Keep replies short: search, read the most relevant source, then save a note citing it."
             delay = min(60, 5 * 2 ** (restarts - 1))
             self.journal.event("coordinator", "recovery", f"Restarting in {delay}s because {reason}; next method: {method}", restart=restarts)
             await self.pause(delay)
+
+    def retry_assignment(self, state):
+        """A failed researcher's assignment for its successor: what was tried, why it stopped, and what to do instead."""
+        why = state.stopped or "it failed"
+        if "identical" in why or "without new evidence" in why:
+            advice = "Use other search terms and other tools than those listed, and open a different source."
+        elif "No findings saved" in why:
+            advice = "The sources are there but nothing was noted: read one and save a note about it before searching again."
+        elif "stall" in why:
+            advice = "Take small steps: one search, one source, one note."
+        else:
+            advice = "Skip sources and tools that failed above, and use others."
+        tried = "\n".join(f"- {line}" for line in state.log[-8:])
+        task = state.task.split(RETRY_MARK)[0]
+        return f"{task}{RETRY_MARK} An earlier researcher stopped: {why}." + (f" It had done:\n{tried}\n" if tried else " ") + advice
 
     async def gap_review(self):
         """Follow-up assignments for the key questions the findings do not yet answer well; [] when
@@ -695,6 +925,25 @@ class Engine(PaperWriter):
         if new:
             self.journal.event("memory", "stored", f"Stored {stored} of {len(new)} new findings in long-term memory")
 
+    def load_experiments(self):
+        """For a paper written again (--write-only): the build's saved report, and a copy of the paper it replaces."""
+        run_dir = self.config.run_dir
+        stamp = now()[:19].replace("-", "").replace(":", "")
+        kept = [shutil.copy2(run_dir / f"paper.{end}", run_dir / f"paper.before-{stamp}.{end}") for end in ("md", "html") if (run_dir / f"paper.{end}").is_file()]
+        self.build_report = refine.read_json(run_dir / "build.json", None)
+        if not isinstance(self.build_report, dict) or not {"hypotheses", "results", "benchmarks", "builder", "files"} <= self.build_report.keys():
+            self.build_report = None
+            if self.has_experiments():
+                # The run stopped before its build phase reported: take the hypotheses and results as they were saved.
+                from .builder import BuildPhase
+                self.build_phase = BuildPhase(self)
+                saved = (refine.read_json(run_dir / "hypotheses.json", {}) or {}).get("hypotheses")
+                self.build_phase.tools.hypotheses[:] = [h for h in saved if isinstance(h, dict) and h.get("id") and h.get("statement")] if isinstance(saved, list) else []
+                self.build_report = self.build_phase.report(None)
+        self.journal.event("coordinator", "phase", f"Writing the paper again from {plural(len(self.store.state['notes']), 'saved finding')}"
+                           + (f" and the results of {len(self.build_report['results'])} of {len(self.build_report['hypotheses'])} hypotheses" if self.build_report else "")
+                           + (f"; the earlier paper is kept in {Path(kept[0]).name}" if kept else ""))
+
     async def build(self):
         from .builder import BuildPhase
         self.phase_deadline = self.build_deadline
@@ -708,10 +957,28 @@ class Engine(PaperWriter):
         except Exception as e:
             self.journal.event("coordinator", "error", f"Build phase failed: {type(e).__name__}: {e}", traceback=traceback.format_exc())
             self.build_report = self.build_phase.report(None)
+            return
+        if self.build_report is None:
+            # With the evidence in hand, no experiment on this computer would answer the question:
+            # spend the time on what the findings still leave open.
+            self.building, self.build_phase = False, None
+            self.phase, self.phase_deadline = "research", self.build_deadline
+            self.phase_started.pop("build", None)
+            if self.strategy:
+                self.strategy.update(needs_code=False, decided_by="agen1", code_reason=self.declined or "no experiment here would answer the question")
+                self.save_study()
+            if follow_up := await self.gap_review():
+                await self.research(follow_up)
+
+    def save_study(self):
+        """Keep plan.json in step with a decision that changed after planning."""
+        path = self.config.run_dir / "plan.json"
+        saved = refine.read_json(path, {}) or {}
+        atomic_json(path, {**saved, **self.study})
 
     def schedule(self):
         research = self.research_end - self.started
-        return {"research_seconds": round(research), "build_seconds": round(self.build_deadline - self.research_end) if self.config.build else 0,
+        return {"research_seconds": round(research), "build_seconds": round(self.build_deadline - self.research_end) if self.building else 0,
                 "writing_reserve_seconds": round(self.reserve)}
 
     def enter(self, phase):
@@ -733,8 +1000,11 @@ class Engine(PaperWriter):
     async def run(self):
         self.journal.event("coordinator", "start", f"Research topic: {self.config.topic}", hours=self.config.hours, workers=self.config.workers,
                            base_url=self.config.base_url, model=self.config.model, memory=self.memory.description, **self.schedule())
-        if self.config.build:
+        if self.config.build and not self.config.write_only:
             plan = self.schedule()
+            if self.config.decide and not self.config.must_build:
+                self.journal.event("coordinator", "schedule", "agen1 decides from the question whether to write code, whether the paper needs figures, "
+                                   "and what it contains (--build and --research-only decide for it)")
             self.journal.event("coordinator", "schedule", f"Research up to {plan['research_seconds']}s, then build for the rest "
                                f"(at least {plan['build_seconds']}s), then write ({plan['writing_reserve_seconds']}s reserved)")
         status = asyncio.create_task(self.status_loop())
@@ -742,7 +1012,9 @@ class Engine(PaperWriter):
             self.start_iteration()
             await self.recall_memories()
             await self.remember_feedback()
-            if self.remaining() > 0:
+            if self.config.write_only:
+                self.load_experiments()
+            elif self.remaining() > 0:
                 self.enter("research")
                 self.write_status()
                 assignments = await self.plan()
@@ -750,7 +1022,7 @@ class Engine(PaperWriter):
             else:
                 self.journal.event("coordinator", "phase", "Research time is zero: building on the saved evidence")
             await self.remember_findings()
-            if self.config.build and not self.stop.is_set() and not self.budget_exhausted:
+            if self.building and not self.config.write_only and not self.stop.is_set() and not self.budget_exhausted:
                 await self.build()
             self.enter("writing")
             generated = await self.synthesize()
@@ -779,8 +1051,14 @@ class Engine(PaperWriter):
                     summary["build"]["integrity"] = {
                         "deviations": len((integrity.get("preregistration") or {}).get("deviations", [])),
                         "checks": {hid: check_text(c) for hid, c in (integrity.get("checks") or {}).items()},
-                        "reproduced": f"{reproduction['reproduced']}/{reproduction['total']}" if reproduction.get("total") else "not run",
+                        "reproduced": (f"{reproduction['reproduced']}/{reproduction['total']}" + (" before the last repair" if reproduction.get("before_repair") else "")
+                                       if reproduction.get("total") else "not run"),
                         "code_issues": {s: sum(i["severity"] == s for i in review.get("issues", [])) for s in ("critical", "major", "minor")} if review else "not run"}
+            if self.config.write_only:
+                # The run's own time, rounds, and workers stay; only the paper is new.
+                earlier = refine.read_json(self.config.run_dir / "summary.json", {}) or {}
+                written = {"time": now(), "seconds": round(summary["elapsed_seconds"]), "tokens": summary["tokens"]}
+                summary = {**summary, **earlier, **{k: summary[k] for k in ("model_synthesis", "verification", "build") if k in summary}, "written_again": written}
             atomic_json(self.config.run_dir / "summary.json", summary)
             atomic_json(self.config.run_dir / "status.json", {"phase": "complete", **summary})
             self.journal.event("coordinator", "complete", "Run complete; evidence, logs, and paper saved", **summary)

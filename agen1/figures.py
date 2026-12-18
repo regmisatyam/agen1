@@ -89,3 +89,32 @@ def line_chart(values, *, title, y_label, x_label="Benchmark run", target=None):
     parts.append(f'<text x="{x(count - 1) + 10:.1f}" y="{end_y + 4:.1f}" font-size="12" font-weight="600" fill="{TEXT}">{tick_label(values[-1])}</text>')
     parts.append("</svg>")
     return "\n".join(parts) + "\n"
+
+
+def bar_chart(labels, values, *, title, y_label):
+    """A horizontal SVG bar chart: one labeled bar per row, longest first as given."""
+    row, left, right, top = 30, 210, 84, 44
+    width, height = 640, top + row * len(values) + 48
+    ticks = nice_ticks(min(0, *values), max(0, *values))
+    low, high = ticks[0], ticks[-1]
+    plot_w = width - left - right
+
+    def x(v):
+        return left + plot_w * (v - low) / (high - low)
+    bottom = top + row * len(values)
+    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+             f'font-family="{FONT}" role="img" aria-label="{escape(title)}">',
+             f"<title>{escape(title)}</title>",
+             f'<rect width="{width}" height="{height}" fill="{SURFACE}"/>',
+             f'<text x="12" y="24" font-size="15" font-weight="600" fill="{TEXT}">{escape(title[:80])}</text>']
+    for tick in ticks:
+        parts.append(f'<line x1="{x(tick):.1f}" x2="{x(tick):.1f}" y1="{top}" y2="{bottom}" stroke="{GRID}" stroke-width="1"/>')
+        parts.append(f'<text x="{x(tick):.1f}" y="{bottom + 18}" font-size="12" text-anchor="middle" fill="{MUTED}">{tick_label(tick)}</text>')
+    for i, (label, value) in enumerate(zip(labels, values)):
+        y, start, end = top + row * i, min(x(0), x(value)), max(x(0), x(value))
+        parts.append(f'<text x="{left - 10}" y="{y + 19}" font-size="12" text-anchor="end" fill="{TEXT}">{escape(label[:30])}</text>')
+        parts.append(f'<rect x="{start:.1f}" y="{y + 6}" width="{max(1, end - start):.1f}" height="{row - 12}" rx="2" fill="{SERIES}"/>')
+        parts.append(f'<text x="{end + 6:.1f}" y="{y + 19}" font-size="12" font-weight="600" fill="{TEXT}">{tick_label(value)}</text>')
+    parts.append(f'<text x="{left + plot_w / 2:.1f}" y="{height - 8}" font-size="12" text-anchor="middle" fill="{MUTED}">{escape(y_label)}</text>')
+    parts.append("</svg>")
+    return "\n".join(parts) + "\n"

@@ -6,6 +6,8 @@ import unittest
 
 from agen1.config import Config
 from agen1.figures import line_chart, nice_ticks
+from agen1.engine_base import bare_headings, paper_parts, writing_guide
+from agen1.strategy import paper_structure
 from agen1.paper import (cited_ids, ieee_reference, initials, number_citations, place_artifacts, references, roman, to_html)
 from agen1.storage import Journal, Store
 from agen1.tools import Tools
@@ -67,6 +69,33 @@ class ArtifactTests(unittest.TestCase):
         self.assertIn('accuracy &lt;H1&gt;', svg)
         self.assertIn('target 0.9', svg)
         self.assertEqual(svg.count('<circle'), 3)
+
+
+    def test_a_figure_mentioned_in_a_sentence_follows_its_paragraph(self):
+        draft = '# T\n\n## I. Evidence\nRates fell. [[F1]] Fig. 1 shows this.\n\nMore text with [[F1]].\n\n## II. Discussion\nSo.'
+        paper = place_artifacts(draft, {'F1': '![Fig. 1. Rates](a.svg)'}, {'F1': 'Fig. 1'})
+        self.assertIn('Rates fell. Fig. 1 shows this.\n\n![Fig. 1. Rates](a.svg)\n\nMore text with Fig. 1.', paper)
+        self.assertEqual(paper.count('a.svg'), 1)
+
+
+class HeadingTests(unittest.TestCase):
+    def test_instructions_copied_into_headings_are_removed(self):
+        """A live run's paper had headings like "## V. Results: Report total time and ns/query with 95% CIs"."""
+        structure = paper_structure([{'heading': 'Cost model: the trade-off', 'purpose': 'explain the trade-off'},
+                                     {'heading': 'Results', 'purpose': 'Report total time and the crossover'}], True)
+        guide = writing_guide(structure)
+        self.assertNotRegex(guide, r'(?m)^## .*: ')
+        self.assertIn('## II. Cost model – the trade-off\n(To write here, not to copy: explain the trade-off', guide)
+        self.assertEqual(sum(map(len, paper_parts(guide))), sum(map(len, paper_parts(structure))))
+        # Copied whole, as that model did, the instructions go; a sentence of the writer's own stays.
+        copied = '\n\nBody text.\n\n'.join(line for line in structure.splitlines() if line.startswith('## '))
+        cleaned = bare_headings(copied, structure)
+        self.assertIn('## I. Introduction\n\nBody text.', cleaned)
+        self.assertRegex(cleaned, r'(?m)^## III?I?\. Results$')
+        self.assertNotRegex(cleaned, r'(?m)^## .*: ')
+        self.assertNotIn('crossover', cleaned)
+        own = bare_headings('## Abstract: Sorting keys first saved 2% at one million keys.\n\n### A. Setup: timing\n\nText.', structure)
+        self.assertEqual(own, '## Abstract\n\nSorting keys first saved 2% at one million keys.\n\n### A. Setup: timing\n\nText.')
 
 
 class HtmlTests(unittest.TestCase):

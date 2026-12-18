@@ -11,7 +11,7 @@ import signal
 import sys
 import time
 
-from .benchmarks import Benchmarks, fmt, load_manifest
+from . import bench, browser, evaluate, sandbox
 from .config import Config, load_env_file
 from .dashboard import read_json, render
 from .materials import import_materials
@@ -29,7 +29,7 @@ DEFAULT_MODEL = 'qwen2.5:14b'
 
 
 DESCRIPTION = 'Autonomous, local-first research lab: literature research, then code, benchmarks, and a paper'
-COMMANDS = ('run', 'add-material', 'status', 'watch', 'bench', 'feedback', 'memory', 'doctor')
+COMMANDS = ('run', 'add-material', 'status', 'watch', 'bench', 'eval', 'browser', 'feedback', 'memory', 'doctor')
 
 
 def run_parser():
@@ -49,19 +49,33 @@ def parser():
     return p
 
 
+def positive_seconds(value):
+    seconds = float(value)
+    if not 0 < seconds < float('inf'):
+        raise argparse.ArgumentTypeError('must be a positive number of seconds')
+    return seconds
+
+
 def add_run_options(run):
     run.add_argument('topic', nargs='?', help='Research question; optional when resuming')
     duration = run.add_mutually_exclusive_group()
     duration.add_argument('--hours', type=float, help='Maximum session duration, including building and writing (default: 1 hour)')
     duration.add_argument('--seconds', type=float, help='Set a short duration in seconds, including building and writing')
-    run.add_argument('--research-time', default=os.getenv('AGEN1_RESEARCH_TIME', '40%'),
-                     help='Time for literature research: a share like 40%% or a duration like 45m, 1.5h, 900s. '
-                          'The rest of the session builds and runs the system; unused research time rolls over to building (default: 40%%)')
-    run.add_argument('--research-only', dest='build', action='store_false', help='Skip the build phase: research and write a literature paper only')
+    run.add_argument('--research-time', default=os.getenv('AGEN1_RESEARCH_TIME', 'auto'),
+                     help='Time for literature research: auto lets the study plan decide, or give a share like 40%% or a duration like 45m, 1.5h, 900s. '
+                          'The rest of the session builds and runs the system; unused research time rolls over to building (default: auto)')
+    run.set_defaults(decide=True)
+    building = run.add_mutually_exclusive_group()
+    building.add_argument('--build', dest='must_build', action='store_true',
+                          help='Always write and run code. By default agen1 decides from the question whether the study needs any')
+    building.add_argument('--research-only', dest='build', action='store_false', help='Never write code: research and write a literature paper only')
     run.add_argument('--refine', nargs='?', const='', default=None, metavar='FOCUS',
                      help='Refine the run in --run-dir: archive its paper, then research and build again where it fell short '
                           '(refuted, inconclusive, or untested hypotheses, failed benchmarks, open problems, corrections). '
                           'Optional text says what to focus on')
+    run.add_argument('--write-only', action='store_true',
+                     help="With --run-dir: research and build nothing, and write the paper again from the run's saved findings, results, and figures, "
+                          'for example after the model server failed while the paper was written. The earlier paper is kept beside it')
     run.add_argument('--hypothesis', dest='hypotheses', action='append', default=[], help='Your own hypothesis to build and test; repeat for several. Otherwise the model proposes them')
     run.add_argument('--max-hypotheses', type=int, default=3, help='Most hypotheses the model may propose (default: 3)')
     run.add_argument('--command-timeout', type=float, default=900, help='Longest single build shell command in seconds; background processes are unlimited (default: 900)')
@@ -98,12 +112,16 @@ def add_run_options(run):
                      help='Sampling temperature of every request (env: AGEN1_TEMPERATURE; default: 0.6). '
                           'Low values can make reasoning models repeat themselves until the output limit')
     run.add_argument('--access', choices=('full', 'restricted'), default=os.getenv('AGEN1_ACCESS', 'full'),
-                     help='full (default): research agents may also run shell commands, and file tools reach the whole computer. '
+                     help='full (default): research agents may also run shell commands, and file tools reach what the sandbox allows. '
                           'restricted: research agents get no shell and file tools stay in the run directory. '
-                          'Engineers always run shell commands with your OS permissions; neither is a sandbox')
+                          'Engineers always run shell commands. --sandbox limits what all of them can reach')
+    add_sandbox(run)
     # Older spellings of --access full, which is now the default.
     run.add_argument('--allow-shell', action='store_true', help=argparse.SUPPRESS)
     run.add_argument('--full-access', action='store_true', help=argparse.SUPPRESS)
+    run.add_argument('--browser', choices=browser.MODES, default=os.getenv('AGEN1_BROWSER', 'auto'),
+                     help="agen1's own browser for searching and reading the web: auto uses it hidden when it is installed (agen1 browser install), "
+                          'show opens its window so you can follow along, off uses plain requests only (default: auto)')
     run.add_argument('--memory', choices=('auto', 'local', 'cloud', 'off'), default=os.getenv('AGEN1_MEMORY', 'auto'),
                      help='Long-term memory with mem0: auto uses local mem0 when installed; cloud uses MEM0_API_KEY (default: auto)')
     run.add_argument('--memory-dir', type=Path, default=None, help='Local memory store (env: AGEN1_MEMORY_DIR; default: ~/.agen1/memory)')
@@ -112,6 +130,14 @@ def add_run_options(run):
     run.add_argument('--memory-config', type=Path, default=None, help='JSON file with a full mem0 configuration, replacing the local defaults')
     run.add_argument('--verbose', action='store_true', help='Display full conversations and tool results in terminal')
     run.add_argument('--demo', action='store_true', help='Offline synthetic demonstration; no LLM or API keys required')
+
+
+def add_sandbox(parser):
+    parser.add_argument('--sandbox', choices=sandbox.MODES, default=os.getenv('AGEN1_SANDBOX', 'auto'),
+                        help="Run agents' commands in a sandbox: they write only in the run's folders, a temporary folder, and package caches, cannot read your keys or "
+                             'personal folders, and cannot control other programs. auto (default) uses it where it works (macOS; Linux with bubblewrap), on insists on it, off')
+    parser.add_argument('--allow-read', type=Path, action='append', default=[Path(p) for p in os.getenv('AGEN1_ALLOW_READ', '').split(os.pathsep) if p], metavar='PATH',
+                        help='A folder or file outside the run that sandboxed agents may read, such as a dataset; repeat for several (env: AGEN1_ALLOW_READ)')
 
 
 def add_commands(commands):
@@ -125,11 +151,28 @@ def add_commands(commands):
     watch = commands.add_parser('watch', help='Live dashboard of a run in progress (Ctrl+C to leave; the run keeps going)')
     watch.add_argument('run_dir', type=Path)
     watch.add_argument('--interval', type=float, default=3, help='Refresh seconds (default: 3)')
-    bench = commands.add_parser('bench', help="Run a run's benchmarks now, even while the agent is still writing code")
-    bench.add_argument('run_dir', type=Path)
-    bench.add_argument('--only', action='append', default=[], metavar='NAME', help='Run only this benchmark; repeat for several')
-    bench.add_argument('--in-place', action='store_true', help='Run in project/ itself instead of a snapshot copy')
-    bench.add_argument('--list', action='store_true', help='List the benchmark definitions without running them')
+    run_benchmarks = commands.add_parser('bench', help="Run the benchmarks of a run, or of every run, now; works while the agent is still writing code")
+    run_benchmarks.add_argument('run_dir', type=Path, nargs='?', help='The run; with --all, the folder of runs (default: runs)')
+    run_benchmarks.add_argument('--all', action='store_true', help='Run the benchmarks of every run in the folder and write one report')
+    run_benchmarks.add_argument('--check', action='store_true', help='Run nothing: report missing scripts, programs, and Python modules, numbers that may be made up, hypotheses without a benchmark, '
+                       'and success criteria that cannot test their hypothesis')
+    run_benchmarks.add_argument('--clean', action='store_true', help='Run the committed code in a clean copy without its saved results')
+    run_benchmarks.add_argument('--max-seconds', type=positive_seconds, help='Stop any one benchmark after this long')
+    run_benchmarks.add_argument('--no-save', action='store_true', help="Show the results without adding them to the run's history or writing a report")
+    run_benchmarks.add_argument('--only', action='append', default=[], metavar='NAME', help='Run only this benchmark; repeat for several')
+    run_benchmarks.add_argument('--in-place', action='store_true', help='Run in project/ itself instead of a snapshot copy')
+    run_benchmarks.add_argument('--list', action='store_true', help='List the benchmark definitions without running them')
+    add_sandbox(run_benchmarks)
+    evaluate = commands.add_parser('eval', help='Run research questions with known answers and score the results, or score finished runs')
+    evaluate.add_argument('--only', action='append', default=[], metavar='ID', help='Run only this question; repeat for several (--list shows them)')
+    evaluate.add_argument('--list', action='store_true', help='List the questions, what each tests, and how long they take')
+    evaluate.add_argument('--score', type=Path, nargs='+', metavar='RUN', help='Run nothing: check these finished runs for leftovers, untested hypotheses, made-up numbers, weak sources, and more')
+    evaluate.add_argument('--scale', type=positive_seconds, default=1, help='Multiply the time of every question (default: 1)')
+    evaluate.add_argument('--least', type=float, default=0, metavar='SHARE', help='Exit with 4 when a run scores below this share, such as 0.8')
+    evaluate.add_argument('--folder', type=Path, default=Path('runs') / 'eval', help='Where the runs and reports go (default: runs/eval)')
+    evaluate.add_argument('options', nargs='*', help='After --: options for every run, such as -- --model NAME --no-reasoning')
+    open_browser = commands.add_parser('browser', help="Open agen1's own browser, or install it")
+    open_browser.add_argument('page', nargs='?', help='An address or search words to open; "install" downloads Electron with npm into ~/.agen1/browser')
     feedback = commands.add_parser('feedback', help="Correct a run's agents, e.g. a claim its sources do not support; they see it at their next step")
     feedback.add_argument('run_dir', type=Path, nargs='?', help='The run to correct; leave out with --always')
     feedback.add_argument('text', nargs='?', help='The correction; leave out to list the feedback')
@@ -161,6 +204,11 @@ async def doctor(args):
     if mem0 and os.getenv('AGEN1_MEMORY_EMBEDDER', 'fastembed').startswith('fastembed') and importlib.util.find_spec('fastembed') is None:
         print('  warning: the default embedder needs fastembed: ' + INSTALL_HINT)
     print(f'git (project checkpoints): {"found" if shutil.which("git") else "not found; build checkpoints are skipped"}')
+    electron = browser.electron_path()
+    print(f"agen1's browser (Electron): {electron or 'not installed; ' + browser.INSTALL_HINT}")
+    print(f"Sandbox for agents' commands: {sandbox.unavailable() or 'works'}" + ('' if os.getenv('AGEN1_SANDBOX', 'auto') != 'off' else ' (AGEN1_SANDBOX=off turns it off)'))
+    print('Web search: ' + ('Brave Search API' if os.getenv('BRAVE_SEARCH_API_KEY') and not (electron and os.getenv('AGEN1_SEARCH', '').lower() == 'browser') else
+                            f"agen1's browser ({browser.search_url()})" if electron else 'none; install the browser or set BRAVE_SEARCH_API_KEY'))
     headers = {'Authorization': 'Bearer ' + os.environ['LOCAL_LLM_API_KEY']} if os.getenv('LOCAL_LLM_API_KEY') else {}
     print(f'Model server: {args.base_url}')
     data = await HTTP(10).json(args.base_url.rstrip('/') + '/models', headers=headers)
@@ -184,6 +232,9 @@ async def run(config, compact=False):
     llm = LLM(config, journal, http)
     await resolve_context_limit(config, llm, journal)
     tools = Tools(config, store, journal, http)
+    tools.browser = browser.for_run(config, journal)
+    if config.allow_shell or config.build:
+        tools.sandbox = sandbox.for_run(config, journal)
     memory = Memory.open(config, journal)
     engine = Engine(config, llm, tools, store, journal, memory)
     loop = asyncio.get_running_loop()
@@ -202,10 +253,9 @@ async def run(config, compact=False):
         if config.demo:
             journal.event('coordinator', 'demo', 'OFFLINE DEMO: all retrieved evidence is synthetic')
         if config.allow_shell:
-            journal.event('coordinator', 'permissions', 'Full access: research agents may also run shell commands with your OS permissions; this is not a sandbox '
-                          '(--access restricted, or /access restricted, turns it off)')
+            journal.event('coordinator', 'permissions', 'Full access: research agents may also run shell commands (--access restricted, or /access restricted, turns it off)')
         if config.build:
-            journal.event('coordinator', 'permissions', f'The build agent runs shell commands with your OS permissions in {config.run_dir / "project"}; this is not a sandbox')
+            journal.event('coordinator', 'permissions', f'Engineers run shell commands in {config.run_dir / "project"}')
         journal.event('coordinator', 'watch', f'Follow along from another terminal: agen1 watch {config.run_dir}')
         return await engine.run()
     finally:
@@ -214,6 +264,7 @@ async def run(config, compact=False):
         # The local store allows one client at a time, and the interactive session runs
         # several runs in one process.
         memory.close()
+        await tools.close()
 
 
 async def resolve_context_limit(config, llm, journal):
@@ -254,32 +305,6 @@ def run_directory(path):
     if not directory.is_dir():
         raise ValueError(f'No run directory at {directory}')
     return directory
-
-
-async def bench(args):
-    directory = run_directory(args.run_dir)
-    project = directory / 'project'
-    if not project.is_dir():
-        raise ValueError('This run has no project/ yet; the build phase creates it after research')
-    if args.list:
-        for b in load_manifest(project) or []:
-            print(f"{b['name']}: {b['command']}  (metric {b['metric'] or '—'}, goal {b['goal']}, target {fmt(b['target'])}, timeout {b['timeout']:.0f}s)")
-        return 0
-    journal = Journal(directory, quiet=True)
-    print(f"Running benchmarks {'in place' if args.in_place else 'on a snapshot of'} {project} ...", flush=True)
-    result = await Benchmarks(directory, project, journal.clean).run('user', args.only or None, use_snapshot=not args.in_place)
-    if not result['results']:
-        print(result.get('message', 'No benchmarks defined yet.'))
-        return 0
-    journal.event('benchmarks', 'user', 'User ran benchmarks: ' + '; '.join(f"{r['name']} {r['status']} {fmt(r['value'])}" for r in result['results']))
-    for r in result['results']:
-        print(f"{r['name']:<24} {r['status']:<13} {fmt(r['value']):>10}  target {fmt(r['target'])} ({r['goal']})  {r['seconds']}s  metrics {json.dumps(r['metrics'])}")
-        if r.get('hint'):
-            print('    hint: ' + r['hint'])
-        if r['status'] in ('fail', 'timeout', 'no_metric'):
-            print('    ' + r['output_tail'][-800:].replace('\n', '\n    '))
-    print(f'Scoreboard: {directory / "BENCHMARKS.md"}')
-    return 0 if all(r['status'] == 'pass' for r in result['results']) else 4
 
 
 def watch(args):
@@ -368,6 +393,10 @@ def run_config(values):
     values['topic'] = values.get('topic') or ''
     if values.get('refine') is not None and not existing.exists():
         raise ValueError('--refine continues an existing run: give --run-dir of a finished or stopped run')
+    if values.get('write_only') and not existing.exists():
+        raise ValueError('--write-only needs --run-dir of a run that has saved findings')
+    if values.get('write_only') and (values.get('refine') is not None or values.get('hypotheses') or values.get('proposal') or values.get('material')):
+        raise ValueError('--write-only writes from what the run has saved; leave out --refine, --hypothesis, --proposal, and --material')
     full = values.pop('access', 'full') == 'full'
     values['allow_shell'] = bool(values.get('allow_shell')) or full
     values['full_access'] = bool(values.get('full_access')) or full
@@ -389,6 +418,8 @@ def execute(config, compact=False):
     print(f"Paper: {config.run_dir / 'paper.md'}   (with figures, ready to read or print: {config.run_dir / 'paper.html'})")
     if summary.get('build'):
         print(f"Code: {config.run_dir / 'project'}   Scoreboard: {config.run_dir / 'BENCHMARKS.md'}")
+    if not summary.get('model_synthesis', True):
+        print(f"The model did not write this paper, so it only lists the evidence. Write it again: agen1 run --run-dir {config.run_dir} --write-only")
     if not compact:
         print(f"Refine where it fell short: agen1 run --run-dir {config.run_dir} --refine   "
               f"Correct it: agen1 feedback {config.run_dir} \"...\"")
@@ -434,8 +465,12 @@ def main(argv=None):
         if args.command == 'doctor':
             asyncio.run(doctor(args))
             return 0
+        if args.command == 'eval':
+            return evaluate.command(args)
         if args.command == 'bench':
-            return asyncio.run(bench(args))
+            return asyncio.run(bench.command(args, run_directory))
+        if args.command == 'browser':
+            return asyncio.run(browser.command(args))
         if args.command == 'watch':
             return watch(args)
         if args.command == 'memory':
