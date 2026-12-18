@@ -278,7 +278,9 @@ class BuildPhase:
                     digest = hashlib.sha256(start + file.read() + str(stat.st_size).encode()).hexdigest()[:16]
         except OSError:
             return ""
-        self.hashes[str(path)] = (key, digest)
+        # Linux stamps files every few milliseconds only: a file written just now can change again and keep its time.
+        if time.time_ns() - stat.st_mtime_ns > 2_000_000_000:
+            self.hashes[str(path)] = (key, digest)
         return digest
 
     def progress_mark(self):

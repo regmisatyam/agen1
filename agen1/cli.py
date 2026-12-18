@@ -205,7 +205,7 @@ async def doctor(args):
         print('  warning: the default embedder needs fastembed: ' + INSTALL_HINT)
     print(f'git (project checkpoints): {"found" if shutil.which("git") else "not found; build checkpoints are skipped"}')
     electron = browser.electron_path()
-    print(f"agen1's browser (Electron): {electron or 'not installed; ' + browser.INSTALL_HINT}")
+    print(f"agen1's browser (Electron): {electron or 'not installed; ' + browser.INSTALL_HINT}" + (f' ({reason})' if electron and (reason := browser.no_display()) else ''))
     print(f"Sandbox for agents' commands: {sandbox.unavailable() or 'works'}" + ('' if os.getenv('AGEN1_SANDBOX', 'auto') != 'off' else ' (AGEN1_SANDBOX=off turns it off)'))
     print('Web search: ' + ('Brave Search API' if os.getenv('BRAVE_SEARCH_API_KEY') and not (electron and os.getenv('AGEN1_SEARCH', '').lower() == 'browser') else
                             f"agen1's browser ({browser.search_url()})" if electron else 'none; install the browser or set BRAVE_SEARCH_API_KEY'))

@@ -54,7 +54,12 @@ jobs:
           sudo apt-get install -yq bubblewrap xvfb libnss3 libgtk-3-0t64 libasound2t64 libgbm1
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: pip install -e . pytest
-      - run: agen1 browser install
+      - name: Install the browser and start it once (Linux, which has no display of its own)
+        if: runner.os == 'Linux'
+        run: xvfb-run --auto-servernum agen1 browser install
+      - name: Install the browser and start it once (macOS)
+        if: runner.os == 'macOS'
+        run: agen1 browser install
       - name: Tests (Linux)
         if: runner.os == 'Linux'
         run: xvfb-run --auto-servernum python -m pytest -q tests/test_browser.py tests/test_sandbox.py

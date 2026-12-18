@@ -251,7 +251,8 @@ def paper_structure(sections, experiments, figures=True):
     for i, section in enumerate(sections):
         text = "; ".join(filter(None, [section["purpose"].rstrip(". "), *owed.get(i, [])]))
         # The colon ends the heading for everything that reads this structure.
-        lines.append(f"## {roman(i + 1)}. {re.sub(r':\s+', ' – ', section['heading'])}" + (f": {text}." if text else ""))
+        heading = re.sub(r":\s+", " – ", section["heading"])
+        lines.append(f"## {roman(i + 1)}. {heading}" + (f": {text}." if text else ""))
     return ("Write a rigorous, complete research paper in Markdown, in the style of an IEEE paper. These sections were chosen for this study and its "
             "results; write them all, in this order, with these headings:\n"
             "# Title\n"

@@ -168,7 +168,12 @@ class PlanTests(Fixture):
         time.sleep(.01)
         path.write_text('x = 1\n')
         self.assertEqual(phase.progress_mark(), mark)
+        # Linux stamps files every few milliseconds, so a quick edit can leave time and size as they were.
+        stamp = path.stat().st_mtime_ns
+        os.utime(path, ns=(stamp, stamp))
+        mark = phase.progress_mark()
         path.write_text('x = 2\n')
+        os.utime(path, ns=(stamp, stamp))
         self.assertNotEqual(phase.progress_mark(), mark)
 
     async def test_an_interrupted_plan_is_continued(self):

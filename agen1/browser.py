@@ -9,6 +9,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import sys
 import tempfile
@@ -49,6 +50,13 @@ def electron_path():
             return path
     found = shutil.which("electron")
     return Path(found) if found else None
+
+
+def no_display():
+    """Why the browser cannot start here although it is installed, or "". On Linux even a hidden window needs a display."""
+    if platform.system() == "Linux" and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+        return "it needs a display, and this computer has none; on a server, install xvfb and start agen1 with: xvfb-run --auto-servernum agen1 ..."
+    return ""
 
 
 def search_url():
@@ -101,12 +109,15 @@ class Browser:
 
     async def start(self):
         async with self.starting:
-            if self.process and self.process.returncode is None:
+            # The reader ends when the browser dies, which can be noticed before its exit is.
+            if self.process and self.process.returncode is None and not self.reader.done():
                 return
             if self.closed:
                 raise BrowserError("The browser is closed")
             if not self.electron:
                 raise BrowserError(f"agen1's browser is not installed ({INSTALL_HINT})")
+            if self.process:
+                await self.stop()
             self.clean_profile()
             # A new profile each time: nothing a page stores outlives the run.
             self.profile = tempfile.mkdtemp(prefix="agen1-browser-")
@@ -121,7 +132,7 @@ class Browser:
                 await asyncio.wait_for(asyncio.shield(self.ready), START_TIMEOUT)
             except (TimeoutError, BrowserError) as error:
                 await self.stop()
-                raise BrowserError(f"agen1's browser did not start: {error or 'no answer'}") from None
+                raise BrowserError(f"agen1's browser did not start: {no_display() or error or 'no answer'}") from None
 
     async def read(self):
         """Hand each reply to the request it belongs to."""
@@ -219,6 +230,11 @@ def for_run(config, journal):
             raise ValueError(f"--browser show needs agen1's browser. Install it with: {INSTALL_HINT}")
         journal.event("coordinator", "browser", f"agen1's browser is not installed: pages are read without JavaScript ({INSTALL_HINT})")
         return None
+    if reason := no_display():
+        if config.browser == "show":
+            raise ValueError(f"--browser show cannot open a window: {reason}")
+        journal.event("coordinator", "browser", f"agen1's browser cannot start, so pages are read without JavaScript: {reason}")
+        return None
     journal.event("coordinator", "browser", "Agents may search and read the web in agen1's own browser" + ("; its window opens when they first use it" if config.browser == "show" else ""))
     return Browser(show=config.browser == "show", blocked_hosts=[urlsplit(config.base_url).hostname])
 
@@ -227,6 +243,9 @@ async def command(args):
     """`agen1 browser`: open the browser for the user, or install Electron for it."""
     if args.page == "install":
         path = await install()
+        if reason := no_display():
+            print(f"agen1's browser is installed, but it cannot start here: {reason}")
+            return 0
         browser = Browser(electron=path)
         try:
             version = await browser.request("ping")
