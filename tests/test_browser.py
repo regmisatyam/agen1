@@ -44,7 +44,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             await self.browser.request('ping')
 
     async def test_it_is_used_only_when_wanted_and_installed(self):
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'AGEN1_HOME': folder, 'PATH': '/nowhere'}):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'AGEN1_HOME': folder, 'PATH': '/nowhere', 'DISPLAY': ':0'}):
             os.environ.pop('AGEN1_ELECTRON', None)
             journal = Journal(Path(folder) / 'run', quiet=True)
             self.assertIsNone(for_run(Config('t', Path(folder), browser='auto'), journal))
@@ -55,6 +55,33 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             found = for_run(Config('t', Path(folder), browser='auto', base_url='http://model.example/v1'), journal)
             self.assertEqual(found.options['blockedHosts'], ['model.example'])
             self.assertIsNone(for_run(Config('t', Path(folder), browser='off'), journal))
+
+    async def test_a_request_right_after_a_crash_starts_it_again(self):
+        """The reply stream ends first; the exit status may come later, and the request must not go to the dead one."""
+        with self.assertRaisesRegex(BrowserError, 'closed'):
+            await self.browser.request('open', 'a', url='https://example.org/crash')
+        dead = self.browser.process
+        await dead.wait()
+
+        class Unnoticed:
+            returncode = None
+
+            def __getattr__(self, name):
+                return getattr(dead, name)
+        self.browser.process = Unnoticed()
+        self.assertEqual((await self.browser.request('open', 'a', url='https://example.org/1'))['status'], 200)
+
+    def test_a_linux_computer_without_a_display_is_told_so(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'AGEN1_ELECTRON': str(FAKE)}), patch('agen1.browser.platform.system', return_value='Linux'):
+            for name in ('DISPLAY', 'WAYLAND_DISPLAY'):
+                os.environ.pop(name, None)
+            journal = Journal(Path(folder) / 'run', quiet=True)
+            self.assertIsNone(for_run(Config('t', Path(folder), browser='auto'), journal))
+            self.assertIn('xvfb-run', (Path(folder) / 'run' / 'events.jsonl').read_text())
+            with self.assertRaisesRegex(ValueError, 'display'):
+                for_run(Config('t', Path(folder), browser='show'), journal)
+            os.environ['DISPLAY'] = ':99'
+            self.assertIsNotNone(for_run(Config('t', Path(folder), browser='auto'), journal))
 
     def test_the_search_page_can_be_changed(self):
         with patch.dict(os.environ, {'AGEN1_SEARCH_URL': 'https://search.example/?q={query}'}):

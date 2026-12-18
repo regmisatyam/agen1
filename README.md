@@ -164,6 +164,8 @@ agen1 browser                                     # open it yourself
 agen1 run "your question" --browser show          # watch the agents browse, one tab each
 ```
 
+On Linux the browser needs a display, even when it stays hidden. On a server, install `xvfb` and start agen1 with `xvfb-run --auto-servernum agen1 run ...`; without a display agen1 reads pages without JavaScript and says so in the log.
+
 With it, agents can `browse` pages that need JavaScript, `click` links, `type_text` into a site's search box, `scroll`, and `go_back`. `fetch_page` uses it by itself for pages that show nothing without JavaScript. Web search uses the Brave API when `BRAVE_SEARCH_API_KEY` is set, and a search page in the browser otherwise or when the API fails; `AGEN1_SEARCH=browser` always searches in the browser, and `AGEN1_SEARCH_URL` names another search page (`https://…?q={query}`). Every page read is saved as a source and cited like any other.
 
 The browser itself, not only the prompts, limits what agents can do in it:
