@@ -70,9 +70,9 @@ class ParsingTests(unittest.TestCase):
             parse_actions(Reply('{"tool":"shell","args":{"command":"ls"}', 'length'), {'shell': None})
 
     def test_tool_definitions_follow_the_argument_tables_and_the_prompt(self):
-        from agen1.tools import TOOL_ARGS, TOOL_HELP
+        from agen1.tools import BROWSER_TOOLS, TOOL_ARGS, TOOL_HELP
         definitions = {d['function']['name']: d['function'] for d in tool_definitions(TOOL_ARGS, [{'role': 'system', 'content': TOOL_HELP}])}
-        self.assertEqual(set(definitions), set(TOOL_ARGS) - {'recall'}, 'recall is in the prompt only with memory on')
+        self.assertEqual(set(definitions), set(TOOL_ARGS) - {'recall', *BROWSER_TOOLS}, 'recall and the browser are in the prompt only when they are on')
         note = definitions['note']
         self.assertTrue(note['description'].startswith('note(text: str, citations: list[str], quote: str = ""): save an evidence-backed finding'))
         self.assertEqual(note['parameters'], {'type': 'object', 'required': ['text', 'citations'], 'properties': {
@@ -634,7 +634,7 @@ class PlanRecoveryTests(Fixture):
         for saved in ('not json', '[]', '{"assignments":[]}', '{"assignments":[1]}', '{"assignments":["a","b"]}'):
             with self.subTest(saved=saved):
                 (self.directory / 'plan.json').write_text(saved)
-                self.assertIn('primary research papers', (await self.dead_plan())[0])
+                self.assertRegex((await self.dead_plan())[0], r'^Answer: Q1: .*TOON')
 
     async def test_direct_queries_stay_on_topic_and_never_repeat(self):
         engine = self.build(Transport(None))
@@ -1501,7 +1501,7 @@ class PlannerTests(Fixture):
                      '{"assignments":[1]}', '{"assignments":"Study A"}', '{"assignments":{"focus":"Study A"}}',
                      '{"assignments":[]}', '{"tasks":["a"]}', 'not json'):
             with self.subTest(text=text):
-                self.assertIn('primary research papers', (await self.plan(text, workers=1))[0])
+                self.assertRegex((await self.plan(text, workers=1))[0], r'^Answer: Q1: .*TOON')
 
     async def test_extra_assignments_are_shared_rather_than_lost(self):
         """The served model returned several assignments when asked to plan for one worker."""
@@ -1512,8 +1512,9 @@ class PlannerTests(Fixture):
     async def test_missing_assignments_use_defaults(self):
         tasks = await self.plan('{"assignments":["a"]}', workers=3)
         self.assertEqual(tasks[0], 'a')
-        self.assertIn('conflicting evidence', tasks[1])
-        self.assertIn('recent developments', tasks[2])
+        # The others work on the question too, each on a different part of it.
+        self.assertIn('Q2: Which methods', tasks[1])
+        self.assertIn('Q3: Where does the evidence', tasks[2])
         self.assertIn('1 assignments for 3 workers', self.events('recovery')[-1]['summary'])
 
     async def test_unusable_entries_are_skipped_without_losing_the_rest(self):

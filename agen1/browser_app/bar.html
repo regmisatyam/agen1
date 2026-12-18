@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'">
+<title>agen1 browser</title>
+<link rel="stylesheet" href="bar.css">
+<nav id="tabs" role="tablist" aria-label="Tabs"></nav>
+<form id="go">
+  <button type="button" data-do="back" aria-label="Back">&#8592;</button>
+  <button type="button" data-do="forward" aria-label="Forward">&#8594;</button>
+  <button type="button" data-do="reload" aria-label="Reload">&#8635;</button>
+  <input id="address" aria-label="Address or search" placeholder="Search, or type an address" autocomplete="off" spellcheck="false">
+  <span id="who"></span>
+</form>
+<script src="bar.js"></script>
+</html>

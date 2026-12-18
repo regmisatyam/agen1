@@ -15,7 +15,7 @@ def scientist(prompt):
         'rationale': 'Synthetic demonstration rationale' + (f' [{sid.group(1)}]' if sid else ''),
         'citations': [sid.group(1)] if sid else [],
         'experiment': 'Time 2000 membership queries over 5000 synthetic integers with binary search and with a linear scan.',
-        'baseline': 'linear scan', 'metric': 'speedup', 'goal': 'max', 'target': 2}]})
+        'baseline': 'linear scan', 'metric': 'speedup', 'if_true': 50, 'if_false': 1, 'goal': 'max', 'target': 2}]})
 
 
 # A tiny, deterministic engineering session: real files, a real benchmark, a measured result.
@@ -112,6 +112,9 @@ class DemoHTTP:
             if 'You are a fact-checker' in system:
                 claims = json.loads(messages[1]['content'].split('\nExperiment records: ')[0])['claims']
                 return reply(json.dumps({'checks': [{'claim': c['claim'], 'verdict': 'supported', 'problem': '', 'revision': ''} for c in claims]}))
+            if 'You are the editor of a research paper' in system:
+                planned = json.loads(re.search(r'\{"topic".*', messages[1]['content'], re.S)[0])['planned_sections']
+                return reply(json.dumps({'sections': planned, 'leave_out': [], 'charts': []}))
             if 'You review the code of a research experiment' in system:
                 return reply(json.dumps({'issues': []}))
             if "You review a research team's progress" in system:
@@ -124,6 +127,11 @@ class DemoHTTP:
                                                     {'id': 'Q2', 'question': 'When does sorting first pay off?'}],
                                       'success_criteria': ['a speedup of at least 2 measured over repeated trials'],
                                       'figures': ['the speedup across benchmark runs'],
+                                      'needs_code': True, 'code_reason': 'DEMO: a speedup has to be measured here.', 'approach': 'Time both methods on the same queries.',
+                                      'needs_figures': True, 'figures_reason': 'DEMO: the runs show how the speedup varies.', 'max_hypotheses': 1,
+                                      'paper': [{'heading': 'Introduction', 'purpose': 'the question'}, {'heading': 'How the Two Searches Were Timed', 'purpose': 'the method'},
+                                                {'heading': 'Measured Speedup', 'purpose': 'the results'}, {'heading': 'Limitations', 'purpose': 'what the demo cannot show'},
+                                                {'heading': 'Conclusion', 'purpose': 'the answer'}],
                                       'assignments': [{'questions': ['Q1'], 'task': f'DEMO: examine synthetic evidence from perspective {i+1}'} for i in range(count)]})
             elif 'Write a rigorous' in system:
                 sid = re.search(r'"(S[0-9a-f]{10})"', messages[1]['content']).group(1)

@@ -285,7 +285,10 @@ class ResearchTests(unittest.IsolatedAsyncioTestCase):
         seen = self.serve({'https://www.biorxiv.org/': HTTPError('HTTP 403 from www.biorxiv.org', False),
                            'https://api.openalex.org/works/doi:10.1101/2021.03.01.433456': json.dumps(self.WORK).encode(),
                            'https://www.ebi.ac.uk/europepmc/webservices/rest/PMC8123456/fullTextXML': self.ARTICLE.encode()})
-        result = await self.tools.fetch_page('https://www.biorxiv.org/content/10.1101/2021.03.01.433456v2.full')
+        # A key from a .env file would be part of the OpenAlex address.
+        with patch.dict(os.environ):
+            os.environ.pop('OPENALEX_API_KEY', None)
+            result = await self.tools.fetch_page('https://www.biorxiv.org/content/10.1101/2021.03.01.433456v2.full')
         self.assertIn('13 cells per gram', result['text'])
         self.assertIn('open-access copy', result['message'])
         source = self.store.state['sources'][result['source_id']]

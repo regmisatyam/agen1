@@ -7,18 +7,20 @@ import json
 import re
 import time
 import traceback
+from difflib import SequenceMatcher
 
 from . import refine
 from .benchmarks import fmt, history, load_manifest, number
 from .context import Context, Conversation
-from .figures import line_chart
+from .figures import bar_chart, line_chart
 from .memory import Memory
 from .network import CUT_DRAFT_NOTE, ActionFormatError, extract_json, parse_actions, reasoning_actions
 from .paper import (cited_ids, drop_unknown_citations, figure_block, ieee_date, markdown_table, number_citations, place_artifacts,
                     references, roman, table_block, to_html)
 from .processes import machine_summary
 from .storage import atomic_json, brief_result
-from .tools import RECALL_HELP, TOOL_ARGS, TOOL_HELP
+from .strategy import NO_CODE_TYPES, strategy_text
+from .tools import BROWSER_HELP, BROWSER_TOOLS, RECALL_HELP, TOOL_ARGS, TOOL_HELP
 from .verify import check as check_claims, status as check_status
 from .integrity import check_text, issue_line, reproduction_text
 
@@ -105,6 +107,41 @@ def paper_parts(structure):
     return [lines[:first]] + [rest[i:i + 2] for i in range(0, len(rest), 2)]
 
 
+def writing_guide(structure):
+    """The structure as the writer sees it: headings alone on their lines, what each section must say
+    below. With both on one line, a live run's writer copied whole instructions as headings."""
+    lines = []
+    for line in structure.splitlines():
+        heading, colon, duty = line.partition(": ")
+        lines += [heading, f"({DUTY}: {duty})"] if line.startswith("## ") and colon else [line]
+    return "\n".join(lines)
+
+
+DUTY = "To write here, not to copy"
+SECTION_NUMBER = r"(?:(?:[IVXLC]+|\d+)[.)]\s+)?"
+
+
+def bare_headings(draft, structure):
+    """The draft without instructions copied from the structure. Text of its own that a writer put on
+    a heading's line becomes the section's first paragraph."""
+    duties = {}
+    for line in structure.splitlines():
+        if line.startswith("## "):
+            heading, _, duty = line.partition(": ")
+            duties[re.sub(rf"^## +{SECTION_NUMBER}", "", heading).strip().lower()] = duty
+    lines = []
+    for line in draft.splitlines():
+        match = re.match(rf"^(#{{2,3}} +{SECTION_NUMBER})([^:]+):(.*)$", line)
+        if match and (name := match[2].strip()).lower() in duties:
+            rest, duty = match[3].strip(), duties[name.lower()]
+            lines.append(match[1] + name)
+            if rest and not (duty and SequenceMatcher(None, rest[:200].lower(), duty[:len(rest)][:200].lower()).ratio() > .6):
+                lines += ["", rest]
+        elif not line.strip().startswith(f"({DUTY}"):
+            lines.append(line)
+    return "\n".join(lines)
+
+
 def finished_parts(draft, structure):
     """How many of paper_parts(structure) a cut-off draft finished, and their text. A part is
     finished once the draft has gone on to the next part's first numbered section."""
@@ -178,8 +215,7 @@ def normalize_study(data):
     return study
 
 
-# Study types that run no code, and scope text that rules running it out.
-NO_CODE_TYPES = frozenset(("survey", "review", "literature review", "systematic review", "meta-analysis", "theory"))
+# Scope text that rules out running code.
 NO_CODE_SCOPE = re.compile(r"\b(out of scope|not in scope|excluded?|excluding|no (?:new )?(?:experiments?|simulations?|code))\b[^.;]{0,120}?"
                            r"\b(run|running|execut\w*|simulat\w*|experiment\w*|code|implement\w*)\b"
                            r"|\b(running|executing|simulat\w*|experiments?)\b[^.;]{0,80}?\b(out of scope|not in scope|excluded)\b", re.I)
@@ -193,7 +229,9 @@ def fit_to_build(study):
     if str(study.get("study_type", "")).strip().lower() in NO_CODE_TYPES:
         changed.append(f"study type {study['study_type']!r} became 'empirical'")
         study = {**study, "study_type": "empirical"}
-    if study.get("scope") and NO_CODE_SCOPE.search(study["scope"]):
+    # A planner that chose to write code and puts "C++ implementations" out of scope knows what it is doing.
+    chosen = (study.get("strategy") or {}).get("decided_by") == "agen1"
+    if study.get("scope") and not chosen and NO_CODE_SCOPE.search(study["scope"]):
         changed.append("the scope now includes running the experiment code")
         study = {**study, "scope": study["scope"] + " Correction: this run has a build phase, so writing and running the experiment code "
                  "(simulations included) is in scope, whatever the text above says."}
@@ -215,6 +253,8 @@ def study_text(study):
         lines.append("Success criteria:\n" + "\n".join(f"- {c}" for c in study["success_criteria"]))
     if study.get("scope"):
         lines.append(f"Scope: {study['scope']}")
+    if decisions := strategy_text(study):
+        lines.append(decisions)
     return "\n".join(lines)
 
 
@@ -306,4 +346,6 @@ class Worker:
     failed: bool = False
     last_error: str = ""
     since_note: int = 0
+    # Asked once, when finishing, to find something stronger than blogs and forums.
+    asked_for_stronger: bool = False
     log: list = field(default_factory=list)

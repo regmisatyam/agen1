@@ -1,0 +1,20 @@
+:root { color-scheme: light dark; --back: #e9ebee; --front: #fff; --text: #1d2125; --quiet: #5c6570; --line: #cfd4da; --agent: #8a4b08; }
+@media (prefers-color-scheme: dark) { :root { --back: #1b1e22; --front: #2a2e34; --text: #e8eaed; --quiet: #a2abb6; --line: #3b4149; --agent: #f0b35e; } }
+* { box-sizing: border-box; }
+body { margin: 0; height: 76px; overflow: hidden; background: var(--back); color: var(--text); font: 13px system-ui, sans-serif; }
+#tabs { display: flex; gap: 2px; height: 34px; padding: 5px 8px 0; overflow: hidden; }
+.tab { display: flex; align-items: center; flex: 0 1 210px; min-width: 60px; border-radius: 7px 7px 0 0; }
+.tab.current { background: var(--front); }
+.tab button { border: 0; background: none; color: inherit; font: inherit; height: 100%; }
+.tab .name { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: left; padding: 0 4px 0 10px; }
+.tab .close { width: 26px; color: var(--quiet); }
+.agent .name::before { content: attr(data-agent) ": "; color: var(--agent); }
+#new { border: 0; background: none; color: var(--quiet); font-size: 17px; width: 30px; }
+form { display: flex; align-items: center; gap: 4px; height: 42px; padding: 0 8px; background: var(--front); border-bottom: 1px solid var(--line); }
+form button { border: 0; background: none; color: inherit; width: 30px; height: 30px; border-radius: 6px; font-size: 16px; }
+button:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 10%, transparent); }
+button:disabled { opacity: .35; }
+:focus-visible { outline: 2px solid #3b7ddd; outline-offset: -2px; }
+#address { flex: 1; min-width: 0; height: 30px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--back); color: inherit; font: inherit; }
+#who { color: var(--agent); white-space: nowrap; }
+#who:not(:empty) { padding: 0 6px; }

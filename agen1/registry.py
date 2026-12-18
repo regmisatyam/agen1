@@ -15,6 +15,8 @@ from .storage import atomic_json
 
 FILE = "preregistration.json"
 HYPOTHESIS_FIELDS = ("statement", "metric", "goal", "target", "baseline", "experiment", "analysis")
+# The values the metric was expected to have, which show that the criterion tests the statement.
+EXPECTED_FIELDS = ("if_true", "if_false")
 CRITERION_FIELDS = ("metric", "goal", "target", "hypothesis")
 
 
@@ -70,7 +72,9 @@ class Registry:
             key = (h["id"], h.get("revision", 1))
             if key in known:
                 continue
-            entry = {"id": h["id"], "revision": key[1], **{field: h.get(field) for field in HYPOTHESIS_FIELDS}, "registered": now()}
+            entry = {"id": h["id"], "revision": key[1], **{field: h.get(field) for field in HYPOTHESIS_FIELDS},
+                     **{field: h[field] for field in EXPECTED_FIELDS if h.get(field) is not None}, **({"amended": h["amended"]} if h.get("amended") else {}),
+                     "registered": now()}
             entry["sha256"] = digest(entry)
             data["hypotheses"].append(entry)
             known.add(key)
@@ -83,6 +87,19 @@ class Registry:
             self.save(data)
         return added
 
+    def record_amendment(self, old, new, measured):
+        """A corrected criterion is a deviation from the pre-registration, reported like any other."""
+        data = self.load()
+        text = lambda h: f"{h.get('metric')} {'at most' if h.get('goal') == 'min' else 'at least'} {h.get('target')}"
+        data["deviations"].append({"time": now(), "hypothesis": new["id"], "benchmark": f"hypothesis {new['id']}", "field": "criterion", "registered": text(old), "now": text(new),
+                                   "direction": "amended", "after_measurement": measured, "reason": new["amended"]["reason"]})
+        self.save(data)
+
+    @staticmethod
+    def criterion_of(data, hypothesis):
+        """The latest registered revision of a hypothesis, or {}."""
+        return max((h for h in data["hypotheses"] if h.get("id") == hypothesis), key=lambda h: h.get("revision", 1), default={})
+
     @staticmethod
     def revision(data, hypothesis):
         return max((h.get("revision", 1) for h in data["hypotheses"] if h.get("id") == hypothesis), default=1)
@@ -94,6 +111,15 @@ class Registry:
         seen = {(d.get("benchmark"), d.get("field"), json.dumps(d.get("now"))) for d in data["deviations"]}
         for benchmark in benchmarks:
             registered = data["benchmarks"].get(benchmark["name"])
+            own = self.criterion_of(data, benchmark.get("hypothesis"))
+            if own.get("amended") and benchmark.get("metric") == own.get("metric"):
+                # An amended hypothesis is judged by its amended criterion, whatever the manifest still says.
+                judged.append({**benchmark, "goal": own["goal"], "target": own["target"]})
+                continue
+            # A benchmark of the hypothesis's own metric is judged by the hypothesis's target when it names
+            # none. This comes before the comparison below, which would call the missing target a change.
+            if benchmark.get("target") is None and own.get("target") is not None and benchmark.get("metric") == own.get("metric"):
+                benchmark = {**benchmark, "goal": own.get("goal") or "max", "target": own["target"]}
             if registered is None:
                 judged.append(benchmark)
                 continue
@@ -133,5 +159,5 @@ class Registry:
 
     def summary(self):
         data = self.load()
-        return {"hypotheses": [{k: h.get(k) for k in ("id", "revision", "metric", "goal", "target", "registered", "sha256")} for h in data["hypotheses"]],
+        return {"hypotheses": [{k: h.get(k) for k in ("id", "revision", "metric", "goal", "target", "registered", "sha256")} | ({"amended": h["amended"]} if h.get("amended") else {}) for h in data["hypotheses"]],
                 "benchmarks": data["benchmarks"], "deviations": data["deviations"]}

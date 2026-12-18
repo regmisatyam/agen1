@@ -59,7 +59,7 @@ agen1 run "Why does ice float in liquid water?" \
   --run-dir runs/vllm-first --verbose
 ```
 
-This command uses your real model and research providers: it does **not** use `--demo`. By default a session researches for 40% of its time (`--research-time`) and then builds and benchmarks code for its hypotheses in `runs/vllm-first/project/`; add `--research-only` for a literature review alone, as in earlier versions. Follow a run from another terminal with `agen1 watch runs/vllm-first`. Each agent's conversation, tool call, result, and errors are displayed in the terminal. One concurrent generation is a conservative starting point for GPU memory use; the three researchers still run concurrently and queue model requests. Increase `--llm-concurrency` to 2 if your server handles the load comfortably.
+This command uses your real model and research providers: it does **not** use `--demo`. By default agen1 decides from the question whether to build, and how much of the session to research (`--research-time` sets it). When it builds, it writes and benchmarks code for its hypotheses in `runs/vllm-first/project/`; `--build` makes it build, and `--research-only` gives a literature review alone. Follow a run from another terminal with `agen1 watch runs/vllm-first`. Each agent's conversation, tool call, result, and errors are displayed in the terminal. One concurrent generation is a conservative starting point for GPU memory use; the three researchers still run concurrently and queue model requests. Increase `--llm-concurrency` to 2 if your server handles the load comfortably.
 
 Inspect the result:
 
@@ -122,7 +122,7 @@ agen1 run --run-dir runs/my-research --hours 2 \
 
 Resume preserves sources, documents, and notes, and starts a new plan/time budget. Repeat the settings you want to use; model and permission options are not automatically restored from a prior command.
 
-The build agent always runs Bash commands, with your OS user's permissions, in the run's `project/` directory; that directory is not a sandbox. `--allow-shell` additionally gives the *research* agents a shell, and `--full-access` lets file tools reach paths outside the run directory. Neither is needed to import supplied documents.
+Agents run Bash commands in a sandbox where the computer has one (macOS, or Linux with `bubblewrap`), and otherwise with your OS user's permissions; see `--sandbox` and the Permissions note in the README. `--access restricted` takes the *research* agents' shell away and keeps their files in the run directory. No shell is needed to import supplied documents.
 
 ## vLLM troubleshooting
 

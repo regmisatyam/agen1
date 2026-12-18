@@ -1,0 +1,9 @@
+{
+  "name": "agen1-browser",
+  "productName": "agen1-browser",
+  "version": "1.0.0",
+  "description": "The browser agen1's agents search and read the web with",
+  "main": "main.js",
+  "private": true,
+  "license": "GPL-3.0-only"
+}

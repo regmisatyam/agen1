@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 
+from .standing import kind, weak_kinds
+
 
 def atomic_json(path, data):
     path = Path(path)
@@ -17,6 +19,7 @@ def atomic_json(path, data):
 def brief_source(source, excerpt=1200):
     """What a model needs from a source; the store keeps everything else."""
     brief = {k: source[k] for k in ("id", "title", "url", "year", "evidence_type") if source.get(k)}
+    brief["kind"] = kind(source)
     if source.get("authors"):
         brief["authors"] = source["authors"][:3]
     if source.get("pdf_url"):
@@ -207,10 +210,15 @@ class Store:
                 break
             compact.append(item)
         notes = self.state["notes"] if max_notes is None else self.state["notes"][-max_notes:]
-        result = {"notes": list(notes), "notes_total": len(self.state["notes"]), "materials": compact,
+        # A finding no primary or reviewed source supports says so, to the analysts and the writer.
+        labelled = [{**n, "rests_only_on": weak} if (weak := weak_kinds(n["citations"], self.state["sources"])) else n for n in notes]
+        result = {"notes": labelled, "notes_total": len(self.state["notes"]), "materials": compact,
                   "materials_total": len(materials), "materials_omitted": len(materials) - len(compact),
                   "sources": [], "sources_omitted": 0}
         ceiling = limit if notes_limit is None else max(limit, notes_limit)
+        if len(json.dumps(result)) > ceiling:
+            # The findings matter more than their labels.
+            result["notes"] = list(notes)
         size = len(json.dumps(result))
         if size > ceiling and notes_limit is not None:
             result["notes"] = shorten_notes(result["notes"], size - ceiling)

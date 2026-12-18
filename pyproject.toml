@@ -42,3 +42,6 @@ version = {attr = "agen1.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["agen1*"]
+
+[tool.setuptools.package-data]
+agen1 = ["browser_app/*"]
