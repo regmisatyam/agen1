@@ -1,6 +1,6 @@
 import argparse
-from contextlib import contextmanager
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timezone
 import importlib.util
 import json
@@ -11,7 +11,7 @@ import signal
 import sys
 import time
 
-from . import bench, browser, evaluate, sandbox
+from . import autopilot, bench, browser, evaluate, ideas, sandbox
 from .config import Config, load_env_file
 from .dashboard import read_json, render
 from .materials import import_materials
@@ -20,7 +20,7 @@ from .engine import Engine
 from .memory import INSTALL_HINT, Memory, memory_dir, open_backend
 from .network import DEFAULT_CONTEXT_LIMIT, HTTP, LLM, auto_output_tokens, code_part_lines
 from .refine import add_feedback, clear_feedback, load_feedback, standing_path
-from .storage import Journal, Store
+from .storage import Journal, Store, request_stop, run_lock, running, take_stop
 from .tools import Tools
 
 
@@ -29,7 +29,7 @@ DEFAULT_MODEL = 'qwen2.5:14b'
 
 
 DESCRIPTION = 'Autonomous, local-first research lab: literature research, then code, benchmarks, and a paper'
-COMMANDS = ('run', 'add-material', 'status', 'watch', 'bench', 'eval', 'browser', 'feedback', 'memory', 'doctor')
+COMMANDS = ('run', 'ui', 'ideas', 'stop', 'add-material', 'status', 'watch', 'bench', 'eval', 'browser', 'feedback', 'memory', 'doctor')
 
 
 def run_parser():
@@ -72,7 +72,13 @@ def add_run_options(run):
     run.add_argument('--refine', nargs='?', const='', default=None, metavar='FOCUS',
                      help='Refine the run in --run-dir: archive its paper, then research and build again where it fell short '
                           '(refuted, inconclusive, or untested hypotheses, failed benchmarks, open problems, corrections). '
-                          'Optional text says what to focus on')
+                          'Optional text says what to focus on; the ID of an idea on its list, such as I3, takes that idea up instead')
+    run.add_argument('--autopilot', choices=ideas.MODES, default=None,
+                     help='How far the run goes by itself. on: when something keeps failing, search for another way, and when the paper is written, go on with the best idea '
+                          'while time is left. suggest: the same, but which idea comes next is yours to choose. off: neither. '
+                          '--hours and --max-tokens cover all of it (env: AGEN1_AUTOPILOT; default: on)')
+    run.add_argument('--next', dest='look_ahead', action='store_true',
+                     help='With --run-dir: leave the study as it is, look for what is worth doing next, and with autopilot on go on with the best idea')
     run.add_argument('--write-only', action='store_true',
                      help="With --run-dir: research and build nothing, and write the paper again from the run's saved findings, results, and figures, "
                           'for example after the model server failed while the paper was written. The earlier paper is kept beside it')
@@ -143,6 +149,19 @@ def add_sandbox(parser):
 
 
 def add_commands(commands):
+    page = commands.add_parser('ui', help='Open the lab in your browser: every task, engineer, and step, live; ideas, results, and papers')
+    page.add_argument('folder', type=Path, nargs='?', default=Path('runs'), help='The folder of runs, or one run (default: runs)')
+    page.add_argument('--port', type=int, default=int(os.getenv('AGEN1_UI_PORT') or 8321), help='Port on this computer (default: 8321; the next free one when it is taken)')
+    page.add_argument('--no-open', dest='open', action='store_false', help='Print the address without opening it')
+    listed = commands.add_parser('ideas', help="A run's list of ideas: other ways around failures, and what is worth doing next")
+    listed.add_argument('run_dir', type=Path)
+    change = listed.add_mutually_exclusive_group()
+    change.add_argument('--add', metavar='TEXT', help='Put an idea of your own on the list; the run takes it up next')
+    change.add_argument('--choose', metavar='ID', help='Take up this idea next')
+    change.add_argument('--dismiss', metavar='ID', help='Drop this idea; nothing like it is suggested again')
+    change.add_argument('--autopilot', choices=ideas.MODES, help='Change how far the run goes by itself, also while it works')
+    stop = commands.add_parser('stop', help='Ask a run to stop and write its paper from what it has; a second time, to stop at once')
+    stop.add_argument('run_dir', type=Path)
     add = commands.add_parser('add-material', help='Import context into an existing stopped run')
     add.add_argument('--run-dir', type=Path, required=True)
     add.add_argument('--proposal', type=Path, action='append', default=[])
@@ -225,8 +244,9 @@ async def doctor(args):
           f'Context window: not reported by the server; runs assume {DEFAULT_CONTEXT_LIMIT:,} tokens unless you set --context-limit or AGEN1_CONTEXT_LIMIT')
 
 
-async def run(config, compact=False):
-    """compact: the interactive session's console view, which leaves out raw model traffic."""
+async def run(config, compact=False, following=False):
+    """compact: the interactive session's console view, which leaves out raw model traffic. following: another iteration of
+    the session at work, which needs no second introduction."""
     journal = Journal(config.run_dir, verbose=config.verbose, compact=compact, color=compact and sys.stdout.isatty())
     store = Store(config.run_dir, config.topic, journal)
     await import_materials(store, journal, config.proposal, config.material, timeout=config.request_timeout)
@@ -240,17 +260,8 @@ async def run(config, compact=False):
     memory = Memory.open(config, journal)
     engine = Engine(config, llm, tools, store, journal, memory)
     loop = asyncio.get_running_loop()
-    current = asyncio.current_task()
-
-    def interrupt():
-        # First Ctrl+C: stop and write the paper from what was found. Second: stop at once.
-        if engine.stop.is_set():
-            journal.event('coordinator', 'stop', 'Stopping at once; the evidence so far is saved')
-            current.cancel()
-        else:
-            engine.request_stop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, interrupt)
+        loop.add_signal_handler(sig, engine.interrupt)
     try:
         if config.demo:
             journal.event('coordinator', 'demo', 'OFFLINE DEMO: all retrieved evidence is synthetic')
@@ -258,7 +269,11 @@ async def run(config, compact=False):
             journal.event('coordinator', 'permissions', 'Full access: research agents may also run shell commands (--access restricted, or /access restricted, turns it off)')
         if config.build:
             journal.event('coordinator', 'permissions', f'Engineers run shell commands in {config.run_dir / "project"}')
-        journal.event('coordinator', 'watch', f'Follow along from another terminal: agen1 watch {config.run_dir}')
+        if not following:
+            journal.event('coordinator', 'watch', f'Follow along in your browser: agen1 ui {config.run_dir.parent}   or from another terminal: agen1 watch {config.run_dir}')
+        if config.autopilot != 'off' and not following:
+            journal.event('coordinator', 'autopilot', 'Autopilot is on: once the paper is written, the lab goes on with the best idea until its time is up (--autopilot suggest leaves the choice to you)'
+                          if config.autopilot == 'on' else 'Autopilot suggests: what comes after the paper is your choice')
         return await engine.run()
     finally:
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -291,17 +306,6 @@ async def resolve_context_limit(config, llm, journal):
                   f'engineers write code in parts of at most {code_part_lines(llm.output_budget(False))} lines')
 
 
-@contextmanager
-def run_lock(directory):
-    import fcntl
-    with (directory / '.run.lock').open('a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError('Another research process is using this run directory; stop it before importing materials') from None
-        yield
-
-
 def run_directory(path):
     directory = path.expanduser().resolve()
     if not directory.is_dir():
@@ -316,7 +320,8 @@ def watch(args):
         while True:
             text = render(directory, color=color, width=shutil.get_terminal_size((110, 40)).columns)
             print(('\x1b[2J\x1b[H' if color else '') + text, flush=True)
-            if (read_json(directory / 'status.json', {}) or {}).get('phase') == 'complete':
+            # Between two rounds of autopilot the status is complete for a moment, but the process goes on.
+            if (read_json(directory / 'status.json', {}) or {}).get('phase') == 'complete' and not running(directory):
                 print('\nRun complete. Paper: ' + str(directory / 'paper.md'))
                 return 0
             if not color:
@@ -382,6 +387,39 @@ def feedback_command(args):
     return 0
 
 
+def ideas_command(args):
+    directory = run_directory(args.run_dir)
+    if args.autopilot:
+        ideas.set_mode(directory, args.autopilot)
+        print(f'Autopilot of {directory}: {args.autopilot}')
+        return 0
+    idea = (ideas.add_own(directory, args.add) if args.add else ideas.choose(directory, args.choose) if args.choose else
+            ideas.dismiss(directory, args.dismiss) if args.dismiss else None)
+    if idea:
+        print(f"{idea['id']} [{idea['status']}] {idea['title']}")
+        if idea['status'] == 'chosen':
+            print('The run takes it up when its current paper is written, if time is left.' if running(directory) else f"Take it up now: agen1 run --run-dir {directory} --refine {idea['id']} --hours 2")
+        return 0
+    found = ideas.load(directory)
+    for idea in found:
+        print(f"{idea['id']:<4} {idea['status']:<9} {idea['title']}" + (f"\n{'':14} way around a failure" if idea['kind'] == 'fallback' else ''))
+        for key, label in (('why', 'why'), ('how', 'how'), ('gain', 'brings'), ('changes', 'changes'), ('outcome', 'came of it')):
+            if idea.get(key):
+                print(f"{'':14} {label}: {idea[key][:400]}")
+    print((f"\nTake one up: agen1 run --run-dir {directory} --refine ID   " if found else 'No ideas yet.   ') + f'Look for more: agen1 run --run-dir {directory} --next')
+    return 0
+
+
+def stop_command(args):
+    directory = run_directory(args.run_dir)
+    if not running(directory):
+        print(f'Nothing is running in {directory}')
+        return 1
+    request_stop(directory)
+    print('Asked it to stop and write its paper from what it has. Once more stops it at once.')
+    return 0
+
+
 def run_config(values):
     """A validated Config from run options (argparse dests), resuming the topic of an existing run directory."""
     values = dict(values)
@@ -399,6 +437,13 @@ def run_config(values):
         raise ValueError('--write-only needs --run-dir of a run that has saved findings')
     if values.get('write_only') and (values.get('refine') is not None or values.get('hypotheses') or values.get('proposal') or values.get('material')):
         raise ValueError('--write-only writes from what the run has saved; leave out --refine, --hypothesis, --proposal, and --material')
+    if values.get('look_ahead') and not existing.exists():
+        raise ValueError('--next needs --run-dir of an earlier run')
+    if values.get('look_ahead') and (values.get('refine') is not None or values.get('write_only') or values.get('hypotheses') or values.get('proposal') or values.get('material')):
+        raise ValueError('--next looks at the study as it is; leave out --refine, --write-only, --hypothesis, --proposal, and --material')
+    ideas.named(values['run_dir'], values.get('refine'))  # an unknown ID is said now, not after the paper was archived
+    if values.get('autopilot') is None:
+        values['autopilot'] = ideas.mode(values['run_dir'], os.getenv('AGEN1_AUTOPILOT') or 'on')
     full = values.pop('access', 'full') == 'full'
     values['allow_shell'] = bool(values.get('allow_shell')) or full
     values['full_access'] = bool(values.get('full_access')) or full
@@ -408,11 +453,23 @@ def run_config(values):
 
 
 def execute(config, compact=False):
-    """Run a session to the end and print where its results are. Returns the exit code."""
+    """Run a session to the end, with autopilot on as many iterations as its time allows (autopilot.py), and print where
+    the results are. Returns the exit code."""
     config.run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    whole, started, tokens = replace(config), time.monotonic(), 0
     try:
         with run_lock(config.run_dir):
-            summary = asyncio.run(run(config, compact=compact))
+            # Asked for after an earlier session had ended, a stop is not meant for this one.
+            take_stop(config.run_dir)
+            ideas.set_mode(config.run_dir, config.autopilot)
+            if idea := ideas.named(config.run_dir, config.refine):
+                ideas.choose(config.run_dir, idea['id'])
+            first = following = config
+            while following:
+                config = following
+                summary = asyncio.run(run(config, compact=compact, following=config is not first))
+                tokens += (summary.get('next') or {}).get('tokens', 0)
+                following = None if take_stop(config.run_dir) else autopilot.next_round(whole, summary, time.monotonic() - started, tokens)
     except asyncio.CancelledError:
         print(f'Stopped before the paper was written. Evidence so far: {config.run_dir}', file=sys.stderr)
         return 130
@@ -425,6 +482,8 @@ def execute(config, compact=False):
     if not compact:
         print(f"Refine where it fell short: agen1 run --run-dir {config.run_dir} --refine   "
               f"Correct it: agen1 feedback {config.run_dir} \"...\"")
+    if waiting := sum(i['status'] in ideas.OPEN for i in ideas.load(config.run_dir)):
+        print(f"Ideas for what comes next ({waiting}): agen1 ideas {config.run_dir}")
     return 0 if summary['notes'] or (summary.get('build') or {}).get('results') else 2
 
 
@@ -479,6 +538,13 @@ def main(argv=None):
             return asyncio.run(memory_command(args))
         if args.command == 'feedback':
             return feedback_command(args)
+        if args.command == 'ideas':
+            return ideas_command(args)
+        if args.command == 'stop':
+            return stop_command(args)
+        if args.command == 'ui':
+            from . import ui
+            return ui.command(args)
         if args.command == 'add-material':
             directory = args.run_dir.expanduser().resolve()
             if not args.proposal and not args.material:

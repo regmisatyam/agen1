@@ -38,6 +38,12 @@ agen1 is an autonomous research lab that runs on your own model. Give it a quest
 - **Keeps itself out of loops:** repeated tasks are dropped, progress is measured from real changes, and a stalled build ends instead of burning hours.
 - **Gets full text past paywalls legitimately:** when a publisher blocks it, it finds an open-access copy via OpenAlex, arXiv, or Europe PMC.
 
+## It works on by itself
+- **Another way when something fails.** When tasks keep failing, a step is blocked, or a hypothesis stays undecided, a scout searches papers, documentation, and issue reports for another way to the same goal, and the lead plans with it.
+- **New ideas.** When the paper is written, the scout says what the results make worth doing next, each idea with its reason, plan, and sources.
+- **Autopilot.** It goes on with the best idea, iteration after iteration, until the time you gave it is up or nothing is worth doing. `--autopilot suggest` leaves the choice to you, and `--autopilot off` ends with the first paper.
+- **It learns how to work.** After a run it notes what to do differently next time, and every later run gets those notes.
+
 ## Safe to leave alone
 - **A sandbox for agents' commands** on macOS, and on Linux with `bubblewrap`: they write only in the run's folders, cannot read your keys or personal folders, and cannot control other programs. `--allow-read` opens a folder, and `--sandbox off` turns it off.
 - **Your API keys stay with agen1.** They are never passed to the commands agents run.
@@ -48,7 +54,8 @@ agen1 is an autonomous research lab that runs on your own model. Give it a quest
 - **`--refine`** starts a new iteration that targets what the last one didn't achieve.
 - **`agen1 feedback`** passes corrections to agents while a run is going and to later runs.
 - **Long-term memory** (mem0, optional) carries findings and lessons across runs.
-- **Live view:** `agen1 watch` and `agen1 status` show progress. Every benchmark run is logged and every score is tied to a git commit.
+- **Every step in your browser:** `agen1 ui` shows every task, every engineer, and every step live, with the command, the output, and what the model was shown and answered. Start, stop, and steer runs there.
+- **In the terminal:** `agen1 watch` and `agen1 status` show progress. Every benchmark run is logged and every score is tied to a git commit.
 - **Test every benchmark you have:** `agen1 bench --all` runs those of every past run and says why any failed; `--check` finds the problems without running anything, including benchmarks whose own code says their numbers are made up.
 
 ## Try it in 90 seconds, offline

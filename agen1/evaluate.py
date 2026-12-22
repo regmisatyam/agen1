@@ -235,7 +235,7 @@ def command(args):
             run_dir.mkdir()
             with open(folder / f"{q['id']}.log", "w", encoding="utf-8") as log:
                 code = subprocess.run([sys.executable, "-m", "agen1", "run", q["question"], "--seconds", str(round(q["minutes"] * 60 * args.scale)), "--run-dir", str(run_dir),
-                                       "--memory", "off", "--research-time", "auto", *args.options], stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
+                                       "--memory", "off", "--autopilot", "off", "--research-time", "auto", *args.options], stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
             result = {**score(run_dir, q), "question": q["question"], "exit_code": code}
             results.append(result)
             failed = [c for c in result["checks"] if c["passed"] is False]

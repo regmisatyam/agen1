@@ -8,8 +8,16 @@ def reply(content):
     return {'choices': [{'message': {'content': content}}], 'usage': {'total_tokens': 100}}
 
 
-def scientist(prompt):
+def scientist(prompt, idea=False):
+    """The question's hypothesis, or with `idea` the one that decides the demo scout's idea."""
     sid = re.search(r'"(S[0-9a-f]{10})"', prompt)
+    if idea:
+        return json.dumps({'hypotheses': [{
+            'statement': 'DEMO: on a list of 4 items a linear scan is at least as fast as binary search.',
+            'rationale': 'Synthetic demonstration rationale: a search over so few items has little to save', 'citations': [sid.group(1)] if sid else [],
+            'experiment': 'Time 20000 membership queries over 4 synthetic integers with a linear scan and with binary search.',
+            'baseline': 'binary search', 'conditions': ['linear scan', 'binary search'], 'formula': 'time(linear scan) / time(binary search)', 'metric': 'time_ratio',
+            'if_true': .8, 'if_false': 2, 'goal': 'min', 'target': 1}]})
     return json.dumps({'hypotheses': [{
         'statement': 'DEMO: a sorted array with binary search answers membership queries at least twice as fast as a linear scan.',
         'rationale': 'Synthetic demonstration rationale' + (f' [{sid.group(1)}]' if sid else ''),
@@ -58,8 +66,35 @@ end = time.perf_counter()
 print(json.dumps({"speedup": round((end - middle) / max(middle - start, 1e-9), 2), "correct": float(fast == slow),
                   "binary_search_ms": round((middle - start) * 1000, 3), "linear_scan_ms": round((end - middle) * 1000, 3)}))
 """
-MANIFEST = {'benchmarks': [{'name': 'speedup', 'command': 'python3 bench/speed.py', 'metric': 'speedup', 'goal': 'max',
-                            'target': 2, 'hypothesis': 'H1', 'timeout': 60}]}
+# The benchmark of the idea the demo goes on with when autopilot has time left.
+SHORT = """import json
+import os
+import random
+import sys
+import time
+
+sys.path.insert(0, ".")
+from system import SortedSet, linear_contains
+
+random.seed(int(os.environ.get("AGEN1_SEED", 0)))
+items = random.sample(range(8), 4)
+queries = [random.randrange(8) for _ in range(20000)]
+fast_set = SortedSet(items)
+scans, searches = [], []
+for _ in range(5):
+    start = time.perf_counter()
+    slow = [linear_contains(items, q) for q in queries]
+    middle = time.perf_counter()
+    fast = [q in fast_set for q in queries]
+    end = time.perf_counter()
+    scans.append(middle - start)
+    searches.append(end - middle)
+# Whatever else the computer does can only slow a pass down, so the fastest one counts.
+print(json.dumps({"time_ratio": round(min(scans) / max(min(searches), 1e-9), 3), "correct": float(fast == slow)}))
+"""
+SPEEDUP = {'name': 'speedup', 'command': 'python3 bench/speed.py', 'metric': 'speedup', 'goal': 'max', 'target': 2, 'hypothesis': 'H1', 'timeout': 60}
+SHORT_LISTS = {'name': 'short_lists', 'command': 'python3 bench/short.py', 'metric': 'time_ratio', 'goal': 'min', 'target': 1, 'hypothesis': 'H2', 'timeout': 60}
+MANIFEST = {'benchmarks': [SPEEDUP]}
 
 
 def lead(brief):
@@ -75,22 +110,46 @@ def lead(brief):
 
 def engineer(messages):
     turn = sum(m['role'] == 'assistant' for m in messages)
+    task = re.search(r'Hypothesis (H\d+) in full: (.*)', messages[1]['content'])
+    hypothesis, short = (task[1], '"time_ratio"' in task[2]) if task else ('H1', False)
+    # The benchmarks of other hypotheses stay as they were registered; this hypothesis gets one of its own.
+    listed = re.search(r'^Benchmarks: (\[\{.*\}\])$', messages[-1]['content'], re.M)
+    others = [{**(SPEEDUP if b['name'].startswith('speedup') else SHORT_LISTS), 'name': b['name'], 'hypothesis': b['hypothesis']}
+              for b in (json.loads(listed[1]) if listed else []) if b['hypothesis'] != hypothesis]
+    own = {**(SHORT_LISTS if short else SPEEDUP), 'hypothesis': hypothesis}
+    if any(b['name'] == own['name'] for b in others):
+        own['name'] += '_' + hypothesis.lower()
+    path, content = ('bench/short.py', SHORT) if short else ('bench/speed.py', BENCH)
     steps = [
         {'tool': 'write_file', 'args': {'path': 'system.py', 'content': SYSTEM}},
-        {'tool': 'write_file', 'args': {'path': 'bench/speed.py', 'content': BENCH}},
-        {'tool': 'write_file', 'args': {'path': 'benchmarks.json', 'content': json.dumps(MANIFEST, indent=2)}},
+        {'tool': 'write_file', 'args': {'path': path, 'content': content}},
+        {'tool': 'write_file', 'args': {'path': 'benchmarks.json', 'content': json.dumps({'benchmarks': [*others, own]}, indent=2)}},
         {'tool': 'run_benchmarks', 'args': {}},
     ]
     if turn < len(steps):
         return json.dumps(steps[turn])
     if turn == len(steps):
-        measured = re.search(r'"speedup", "status": "\w+", "value": ([0-9.]+)', messages[-1]['content'])
-        speedup = float(measured.group(1)) if measured else None
+        measured = re.search(rf'"{own["name"]}", "status": "\w+", "value": ([0-9.]+)', messages[-1]['content'])
+        value = float(measured.group(1)) if measured else None
+        held = value is not None and (value <= 1 if short else value >= 2)
         return json.dumps({'tool': 'record_result', 'args': {
-            'hypothesis': 'H1', 'verdict': 'inconclusive' if speedup is None else 'supported' if speedup >= 2 else 'refuted',
-            'summary': 'Synthetic demo: timed 2000 membership queries over 5000 random integers, binary search versus a linear-scan baseline.',
-            'metrics': {} if speedup is None else {'speedup': speedup}}})
+            'hypothesis': hypothesis, 'verdict': 'inconclusive' if value is None else 'supported' if held else 'refuted',
+            'summary': ('Synthetic demo: timed 20000 membership queries over 4 random integers, a linear scan versus a binary-search baseline.' if short else
+                        'Synthetic demo: timed 2000 membership queries over 5000 random integers, binary search versus a linear-scan baseline.'),
+            'metrics': {} if value is None else {own['metric']: value}}})
     return json.dumps({'tool': 'finish', 'args': {'reason': 'Offline demonstration build complete'}})
+
+
+def scout(messages):
+    """Search once, then propose one idea; the lab has it already when it looks again."""
+    turn = sum(m['role'] == 'assistant' for m in messages)
+    if turn == 0:
+        return json.dumps({'tool': 'search_papers', 'args': {'query': 'synthetic demonstration short lists'}})
+    if turn == 1:
+        return json.dumps({'tool': 'propose', 'args': {
+            'title': 'DEMO: find out whether a linear scan is the faster search on very short lists', 'how': 'Time both searches on lists of 4 items with the same queries, and compare the two times.',
+            'why': 'The demo timed only lists of 5000 items, where binary search always wins.', 'gain': 'A rule for when sorting first is not worth it.'}})
+    return json.dumps({'tool': 'finish', 'args': {'reason': 'DEMO: nothing else is worth the time.'}})
 
 
 class DemoHTTP:
@@ -102,7 +161,7 @@ class DemoHTTP:
             if 'Your first hypotheses have been tested' in system:
                 return reply(json.dumps({'hypotheses': [], 'enough': 'DEMO: the measured speedup answers the question.'}))
             if 'You turn research findings into testable hypotheses' in system:
-                return reply(scientist(messages[1]['content']))
+                return reply(scientist(messages[1]['content'], idea='This iteration takes up one idea' in system))
             if 'You are an engineer in an autonomous research lab' in system:
                 return reply(engineer(messages))
             if 'You lead the engineering team' in system:
@@ -118,6 +177,10 @@ class DemoHTTP:
             if 'You are the editor of a research paper' in system:
                 planned = json.loads(re.search(r'\{"topic".*', messages[1]['content'], re.S)[0])['planned_sections']
                 return reply(json.dumps({'sections': planned, 'leave_out': [], 'charts': []}))
+            if 'You are the scout of an autonomous research lab' in system:
+                return reply(scout(messages))
+            if 'You look back at how an autonomous research lab worked' in system:
+                return reply(json.dumps({'lessons': []}))
             if 'You are the skeptic of a research lab' in system:
                 return reply(json.dumps({'problems': [], 'findings': []}))
             if 'You review the code of a research experiment' in system:

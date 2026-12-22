@@ -44,6 +44,12 @@ class PolicyTests(Base):
         for path, allowed in writes.items():
             self.assertEqual(not self.box.refusal(self.home / path, [self.project], write=True), allowed, path)
 
+    def test_agen1s_own_keys_stay_closed_even_in_a_folder_that_was_opened(self):
+        moved = self.home / 'elsewhere'
+        with patch.dict(os.environ, {'AGEN1_HOME': str(moved)}):
+            box = sandbox.Sandbox(self.run_dir, [moved, self.home / '.agen1'], home=self.home)
+        self.assertEqual([bool(box.refusal(path)) for path in (moved / 'ui-key', moved / '.env', self.home / '.agen1' / '.env', moved / 'other')], [True, True, True, False])
+
     def test_commands_do_not_get_api_keys(self):
         env = {'BRAVE_SEARCH_API_KEY': 'x', 'LOCAL_LLM_API_KEY': 'x', 'HF_TOKEN': 'x', 'MY_PASSWORD': 'x', 'SSH_AUTH_SOCK': 'x', 'AWS_SECRET_ACCESS_KEY': 'x',
                'PATH': os.environ['PATH'], 'MAX_TOKENS': '5', 'TOKENIZERS_PARALLELISM': 'false', 'MONKEY': 'x'}

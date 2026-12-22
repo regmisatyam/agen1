@@ -5,12 +5,15 @@ import os
 from pathlib import Path
 import re
 
+from . import ideas
 from .benchmarks import fmt, history, standings
 from .refine import current_results, iterations, load_feedback
 
 
 COLORS = {"pass": "32", "measured": "36", "supported": "32", "complete": "32", "below_target": "33", "inconclusive": "33", "no_metric": "33",
-          "untested": "90", "fail": "31", "timeout": "31", "refuted": "31", "research": "36", "build": "35", "writing": "34"}
+          "untested": "90", "fail": "31", "timeout": "31", "refuted": "31", "research": "36", "build": "35", "writing": "34", "ideas": "36"}
+# Ideas listed; agen1 ideas shows them all.
+MOST_IDEAS = 6
 
 
 def read_json(path, default=None):
@@ -73,8 +76,9 @@ def render(run_dir, color=False, width=110):
     refinement = read_json(run_dir / "refinement.json", {}) or {}
     earlier = iterations(run_dir)
     if earlier:
-        lines.append(f"iteration {earlier + 1}, refining iteration {earlier}" + (f" · focus: {clip(refinement['focus'], 60)}"
-                     if refinement.get("focus") and refinement.get("iteration") == earlier + 1 else ""))
+        now = refinement if refinement.get("iteration") == earlier + 1 else {}
+        lines.append(f"iteration {earlier + 1}, " + (f"taking up {clip(now['focus'], width - 30)}" if now.get("idea") else
+                     f"refining iteration {earlier}" + (f" · focus: {clip(now['focus'], 60)}" if now.get("focus") else "")))
     lines.append("")
     if phase == "complete":
         lines.append(f"Phase: {paint('complete')} · took {duration(status.get('elapsed_seconds'))} · tokens {status.get('tokens', 0):,}")
@@ -110,6 +114,15 @@ def render(run_dir, color=False, width=110):
             lines.append(f"  · {clip(action, width - 6)}")
         if status.get("processes"):
             lines.append("  background: " + ", ".join(f"{n} ({s})" for n, s in status["processes"].items()))
+
+    listed = [i for i in ideas.load(run_dir) if i["status"] in ("new", "chosen", "working")]
+    following = (read_json(run_dir / "summary.json", {}) or {}).get("next") or {}
+    if listed or phase == "complete" and following:
+        lines += ["", f"Ideas ({len(listed)} open; all of them: agen1 ideas {run_dir}):"]
+        for idea in listed[-MOST_IDEAS:]:
+            lines.append(f"  {idea['id']} [{idea['status']}] {clip(idea['title'], width - 22)}")
+        if phase == "complete" and following:
+            lines.append("  " + clip(f"Next: {following['idea']}, {following['title']}" if following.get("idea") else f"Ended: {following['end']}", width - 2))
 
     records = history(run_dir)
     if records or hypotheses:

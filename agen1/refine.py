@@ -6,6 +6,9 @@ building then concentrate on what did not succeed: hypotheses refuted, inconclus
 untested; benchmarks that failed or missed their targets; claims the fact-checker removed; and
 the open problems the paper's own conclusion and limitations name.
 
+An iteration can also take up one idea of the run's list (--refine I3; ideas.py). Then every result
+so far stands, refuted or not: the idea adds to the study instead of repairing it.
+
 Feedback (/feedback, or agen1 feedback) records corrections, such as a claim that its sources do
 not support. Run feedback (feedback.json in the run directory) reaches every agent of that run
 from its next step, even while it runs; standing feedback (~/.agen1/feedback.json) reaches every run.
@@ -17,6 +20,7 @@ from pathlib import Path
 import re
 import shutil
 
+from . import ideas
 from .storage import atomic_json
 
 
@@ -28,6 +32,11 @@ ARCHIVED = ("paper.md", "paper.html", "plan.json", "hypotheses.json", "results.j
 # Sections of a paper that say what is still open.
 OPEN_SECTIONS = re.compile(r"conclusion|future|limitation|threat|open problem|discussion", re.I)
 SUCCESS = ("pass", "measured")
+
+
+# What fell short in the writing or the reading, not in the question: the study is gone through again for these, but they are no idea.
+NO_DRAFT = "The model's paper draft failed validation, so the paper was assembled from the saved notes"
+NO_FINDINGS = "Research saved no findings"
 
 
 def now():
@@ -176,9 +185,9 @@ def outcomes(run_dir):
             target = f" against target {b.get('target')}" if b.get("target") is not None else ""
             unsuccessful.append(f"Benchmark {b.get('name')} ended {b.get('status')} (latest {b.get('latest')}, best {b.get('best')}{target})")
     if summary and summary.get("model_synthesis") is False:
-        unsuccessful.append("The model's paper draft failed validation, so the paper was assembled from the saved notes")
+        unsuccessful.append(NO_DRAFT)
     if summary.get("notes") == 0:
-        unsuccessful.append("Research saved no findings")
+        unsuccessful.append(NO_FINDINGS)
     # The engine's own checks of the experiments: results the final measurements no longer support,
     # benchmarks that did not reproduce in a clean copy, serious code problems, and loosened criteria.
     for record in build.get("results") or []:
@@ -235,10 +244,32 @@ def archive(run_dir):
     return number
 
 
+def whose(idea):
+    """Who wants an idea taken up, in words that follow its ID."""
+    return "your own idea" if idea.get("by") == "you" else "which you chose" if idea.get("status") == "chosen" else "which the lab chose itself"
+
+
+def idea_prompt(refinement, limit):
+    """What every agent of an iteration that takes up an idea needs to know."""
+    idea = refinement["idea"]
+    who = "The user gave it" if idea.get("by") == "you" else "The user chose it from the lab's list" if idea.get("status") == "chosen" else "The lab chose it itself, from what the results so far suggest"
+    lines = [f"This is iteration {refinement['iteration']} of the study. It takes up one idea. {who}.\n{ideas.text(idea)}" + (f"\n  What it should bring: {idea['gain']}" if idea.get("gain") else ""),
+             "Do what this idea asks, and build on what the study has. The results so far stand, whether they support their hypotheses or refute them: do not produce them again, "
+             "and repair what failed earlier only where the idea depends on it."]
+    if refinement.get("results"):
+        lines.append("Results so far:\n" + "\n".join(f"- {r.get('hypothesis')} {r.get('verdict')}: {str(r.get('statement'))[:200]} ({str(r.get('summary'))[:240]})" for r in refinement["results"]))
+    if refinement.get("failed_tasks"):
+        lines.append("Engineering approaches that failed (do not repeat them unchanged):\n" + "\n".join(f"- {item[:300]}" for item in refinement["failed_tasks"]))
+    text = "\n".join(lines)
+    return text[:limit] + (" ...[cut]" if len(text) > limit else "")
+
+
 def refinement_prompt(refinement, limit=6000):
     """What every agent of a refinement iteration needs to know about the earlier one."""
     if not refinement:
         return ""
+    if refinement.get("idea"):
+        return idea_prompt(refinement, limit)
     lines = [f"This is iteration {refinement['iteration']} of the study, refining iteration {refinement['iteration'] - 1}. "
              "Concentrate on what did not succeed there; keep what did."]
     if refinement.get("focus"):

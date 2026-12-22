@@ -137,6 +137,12 @@ class WorkPlan:
     def pending(self):
         return [s for s in self.steps if s["status"] == "pending"]
 
+    def drop_pending(self, why):
+        for step in self.pending():
+            step["status"] = "dropped"
+            step["notes"].append(why)
+        self.save()
+
     def by_id(self, step_id):
         return next((s for s in self.steps if s["id"] == step_id), None)
 
@@ -159,6 +165,8 @@ class WorkPlan:
                 renamed[str(task["ref"])] = step_id
             added.append({"id": step_id, "title": task["title"], "kind": task.get("kind") or "build", "hypothesis": task.get("hypothesis") or "",
                           "instructions": task["instructions"], "depends_on": task.get("depends_on") or [], "done_when": task.get("done_when") or [],
+                          # The idea of the run's list that this step tries out (see ideas.py).
+                          **({"idea": task["idea"]} if task.get("idea") else {}),
                           "stated": bool(task.get("stated")), "status": "pending", "attempts": 0, "notes": [],
                           # Evidence older than this does not finish a step that redoes something.
                           "baseline": self.baseline() if makes_again(task) else None})

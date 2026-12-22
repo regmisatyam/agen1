@@ -5,6 +5,8 @@ from urllib.parse import urlsplit
 import math
 import re
 
+from .ideas import MODES
+
 
 DURATION = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(%|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\s*$", re.I)
 
@@ -138,6 +140,12 @@ class Config:
     refine: str | None = None
     # Only write the paper again, from the run's saved evidence and results.
     write_only: bool = False
+    # How far the run goes by itself (ideas.py). on: search for another way when something keeps failing, and when the
+    # paper is written, go on with the best idea while time is left. suggest: the same, but which idea comes next is
+    # yours to choose. off: neither. The CLI turns it on.
+    autopilot: str = "off"
+    # Begin with what is worth doing next: research and build nothing before that.
+    look_ahead: bool = False
 
     def research_seconds(self):
         return parse_share(self.research_time, self.hours * 3600)
@@ -193,5 +201,7 @@ class Config:
             raise ValueError("browser must be auto, show, or off")
         if self.sandbox not in ("auto", "on", "off"):
             raise ValueError("sandbox must be auto, on, or off")
+        if self.autopilot not in MODES:
+            raise ValueError("autopilot must be on, suggest, or off")
         if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,99}$", self.memory_user):
             raise ValueError("memory_user must be 1-100 letters, digits, '.', '_', '@' or '-'")

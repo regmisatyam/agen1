@@ -181,6 +181,7 @@ def normalize_tasks(value, hypothesis_ids):
         kind = str(item.get("kind") or "").strip().lower()
         task = {"title": (title or instructions)[:200], "instructions": (instructions or title)[:3000],
                 "hypothesis": hypothesis if hypothesis in hypothesis_ids else "", "kind": kind if kind in KINDS else "",
+                **({"idea": idea} if re.fullmatch(r"I\d+", idea := str(item.get("idea") or "").strip().upper()) else {}),
                 "ref": str(item.get("id") or "")[:20],
                 "depends_on": [str(d)[:20] for d in item["depends_on"]][:8] if isinstance(item.get("depends_on"), list) else []}
         task["done_when"], task["stated"] = step_checks({**item, **task}, hypothesis_ids)
@@ -411,12 +412,15 @@ def hypothesis_number(h):
     return int(h["id"][1:]) if str(h.get("id", ""))[1:].isdigit() else 0
 
 
-def revise_hypotheses(items, previous, results, known_sources, limit):
+def revise_hypotheses(items, previous, results, known_sources, limit, idea=""):
     """A refinement's hypotheses: supported ones carried over unchanged with their results, the
     others revised under the same ID (the next revision, which needs a new result) or replaced by
-    new hypotheses with new IDs. Supported results stand even when the scientist leaves them out."""
+    new hypotheses with new IDs. Supported results stand even when the scientist leaves them out.
+
+    idea: the ID of the idea this iteration takes up. It adds to the study, so everything with a result stays, refuted
+    or not, and only what is undecided may be revised. What it adds or revises carries the idea's ID."""
     by_id = {h["id"]: h for h in previous}
-    supported = {hid for hid, r in results.items() if r.get("verdict") == "supported"}
+    supported = {hid for hid, r in results.items() if r.get("verdict") in (("supported", "refuted") if idea else ("supported",))}
     kept, revised, used = [], [], set()
     next_id = 1 + max(map(hypothesis_number, previous), default=0)
     for item in items if isinstance(items, list) else []:
@@ -440,8 +444,10 @@ def revise_hypotheses(items, previous, results, known_sources, limit):
         else:
             h["id"] = f"H{next_id}"
             next_id += 1
+        if idea:
+            h["idea"] = idea
         revised.append(h)
-    kept += [h for hid, h in by_id.items() if hid in supported and hid not in used]
+    kept += [h for hid, h in by_id.items() if hid in (results if idea else supported) and hid not in used]
     return sorted(kept + revised, key=hypothesis_number)
 
 

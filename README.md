@@ -8,6 +8,9 @@ An autonomous research agent with mixture of expert for your research problem. G
 4. **Build and run** (when the question needs it): engineer agents with a real terminal write benchmarks first, then the system, run experiments with baselines, seeds, and significance tests, and draw figures suited to the data. You can check the benchmarks at any time while it works.
 5. **Write and fact-check** an IEEE-style paper with figures, tables, and numbered references, checking every cited claim against its source.
 6. **Refine**: `/refine` starts a new iteration where the paper fell short, and `/feedback` corrects the agents when they get something wrong.
+7. **Go on by itself**: when something keeps failing it looks for another way, and when the paper is written it finds out what is worth doing next and goes on with the best idea until its time is up. See [Autopilot](#autopilot).
+
+`agen1 ui` shows all of it [in your browser](#see-every-step-in-your-browser): every task, every engineer, and every step, live.
 
 It runs against any OpenAI-compatible model server (vLLM, Ollama, LM Studio), keeps long-term memory across runs with [mem0](https://github.com/mem0ai/mem0), and records everything it does to disk.
 
@@ -87,11 +90,60 @@ Typing a question starts the run in the same terminal; `Ctrl+C` stops it and wri
 | `/access full\|restricted` | Full (default): research agents also get a shell, and file tools reach what the sandbox allows |
 | `/set [option value]` | Any `run` option, e.g. `/set request_timeout 180`; `/set` alone lists them |
 | `/runs` · `/resume [n\|dir]` · `/status [n\|dir]` | List, continue, or inspect runs in `./runs` |
-| `/refine [n] [focus]` | A new iteration of the latest run (or run *n*), researching and building where its paper fell short |
+| `/ui` | Open the lab [in your browser](#see-every-step-in-your-browser): every task, engineer, and step |
+| `/autopilot on\|suggest\|off` | How far a run goes [by itself](#autopilot): on with its best idea after the paper, only list ideas, or neither |
+| `/ideas [text]` · `/ideas dismiss I3` | What the latest run could do next, and the ways it found around failures; add an idea of your own, or drop one |
+| `/next [n]` | Look for new ideas in the latest run (or run *n*), and with autopilot on, go on with the best |
+| `/refine [n] [focus]` | A new iteration of the latest run (or run *n*), researching and building where its paper fell short; `/refine I3` takes up idea I3 |
 | `/feedback <text>` · `/feedback always <text>` · `/feedback [clear]` | Correct the latest run's agents, or every run's; list or forget corrections |
 | `/config` · `/reset` · `/doctor` · `/verbose` · `/demo` · `/help` · `/quit` | |
 
 Settings persist in `~/.agen1/settings.json` (`AGEN1_SETTINGS` moves it), so `/url`, `/model`, `/time` and the rest are remembered; saved settings override environment variables. Options on the command line apply to one session: `agen1 --hours 2 --no-reasoning` opens the session with them, and `agen1 "your question" --hours 2` also starts the run at once. Files and hypotheses belong to the next run only. The session shows a compact log without raw model traffic (`/verbose on` shows it); `events.jsonl` keeps everything.
+
+## See every step in your browser
+
+```bash
+agen1 ui                # every run in ./runs, also those started in a terminal; agen1 ui runs/bloom opens one
+```
+
+It prints an address and opens it. The page needs nothing to be installed and loads nothing from the internet.
+
+| Tab | What it shows |
+| --- | --- |
+| **Work** | What each agent is doing now, and phase by phase what each one did: the planner, every researcher, every engineer with its task and how it ended, the reviewers, the writer. Open an agent for its steps as they happen, and a step for its command or call, the output, what the model was shown, and what it answered. Filter by engineers, researchers, or problems, or search |
+| **Ideas** | What the run could do next and the ways it found around failures, each with its reason, plan, and sources. Choose, add, or drop one, and see what the lab has learned about how to work |
+| **Results** | Each hypothesis with its target, measurement, verdict, and what speaks against it; benchmarks, figures, tables, and checks |
+| **Paper** | The paper of every iteration |
+
+You can also start a study there, write to the agents while they work, stop a run (it writes its paper from what it has; a second time stops it at once), continue it, and change its autopilot.
+
+Only your computer can open the page, and only with the key in the address it printed. The browser remembers the key, so next time `http://127.0.0.1:8321` is enough. `--port` or `AGEN1_UI_PORT` changes the port. `Ctrl+C` closes the page; runs go on.
+
+## Autopilot
+
+A run does not wait to be told what to do when something fails or when its paper is written:
+
+- **Another way when something fails.** After two failed engineering tasks in a row, a step that is blocked, or work that changes nothing, a *scout* searches papers, documentation, and issue reports for another way to the same goal, and the lead plans with what it found. It does the same when research comes back empty twice, and once for each hypothesis that ends undecided. The registered targets and conditions stay as they are.
+- **What to do next.** When the paper is written, the scout looks at the results for what they make worth doing: an effect without an explanation, an open objection, a simpler method, a question nobody asked. Each idea says why, how, and what you would know afterwards.
+- **Going on.** With autopilot on, the lab takes up the best idea as the next iteration, as `/refine` does, and the new paper covers the whole study. It ends when the time or tokens are used up, nothing is worth doing, two ideas in a row decided nothing, or you stop it.
+- **Learning from itself.** At the end it reads its own log and notes what to do differently next time in `~/.agen1/lessons.json`. Every later run gets these notes. The page lists them, and you can remove any.
+
+| `--autopilot` | When something fails | After the paper |
+| --- | --- | --- |
+| `on` (the default) | looks for another way | goes on with the best idea while 15 minutes or more are left |
+| `suggest` | looks for another way | lists ideas; which comes next is your choice |
+| `off` | tries again, as the lead plans | ends |
+
+`--hours` and `--max-tokens` cover all iterations together, so **a run now uses the time you give it**; `--autopilot off` ends it with the first paper. The setting can be changed while a run works, and `AGEN1_AUTOPILOT` sets your default. An idea you choose comes first, whatever the setting. The scout only searches and reads: an idea does nothing until the lab or you take it up.
+
+```bash
+agen1 ideas runs/bloom                                 # the list, with reasons and plans
+agen1 ideas runs/bloom --add "Try counting filters"    # your own idea: a run that is working takes it up next
+agen1 ideas runs/bloom --autopilot suggest             # change a run while it works
+agen1 run --run-dir runs/bloom --refine I3 --hours 2   # take up idea I3 of a finished run
+agen1 run --run-dir runs/bloom --next --hours 2        # look for new ideas in a finished run, and go on
+agen1 stop runs/bloom                                  # stop a run from another terminal; it still writes its paper
+```
 
 ## Connect your model
 
@@ -118,13 +170,14 @@ agen1 run "How do Bloom filters trade false-positive rate for memory against exa
 Then, from another terminal, while it works:
 
 ```bash
+agen1 ui runs/bloom             # every task, engineer, and step in your browser
 agen1 watch runs/bloom          # live dashboard: phase, time left, hypotheses, benchmarks, activity
 agen1 bench runs/bloom          # run the benchmarks yourself, right now, on a snapshot of the code
 cat runs/bloom/BENCHMARKS.md    # scoreboard: latest, best, target, trend for each benchmark
 git -C runs/bloom/project log --oneline   # one commit per automatic benchmark run
 ```
 
-`Ctrl+C` stops the agents and still writes the paper. Re-running the same `--run-dir` resumes it.
+`Ctrl+C` stops the agents and still writes the paper. Re-running the same `--run-dir` resumes it. When the paper is written early, the run goes on with its best idea until the two hours are over (see [Autopilot](#autopilot)).
 
 ### What agen1 decides, and how to decide it yourself
 
@@ -370,6 +423,7 @@ Against hallucination and confabulation, agen1 also checks itself:
 7. **Editor** decides what the paper contains now that the results are in: its sections, and which figures and tables help the reader. It cannot leave out the engine's own results table, and whatever it leaves out is listed in the appendix with the reason.
 8. **Writer** produces the paper from every note (or analyst digests of them) plus the hypotheses, benchmark measurements, recorded results, and figures and tables. Citations must be real source IDs, or an honest fallback paper is assembled from the saved files instead. A hypothesis without a recorded result is reported as untested. The paper states the research questions and answers each, and its conclusion says whether each success criterion was met. See [the paper](#the-paper).
 9. **Fact-checker** checks the draft's claims against their sources and the measurements, as described in [Refine and correct a run](#refine-and-correct-a-run).
+10. **Scout** looks for another way when something keeps failing, and after the paper for what is worth doing next; with autopilot on, the next iteration follows (see [Autopilot](#autopilot)).
 
 ## The paper
 
@@ -401,6 +455,7 @@ Every agent role sees only what its job needs, sized from the model's real conte
 | Writer | write the paper | the study plan, corrections, every note (or digests), hypotheses, measurements, results, figures and tables |
 | Code reviewer | find leakage, cached results, unfair baselines, and statistical mistakes in the experiment code | the hypotheses, recorded results, `benchmarks.json`, and the code, benchmark scripts first |
 | Skeptic | find designs that cannot answer their question, and verdicts that do not answer it | the hypotheses, the findings, the cited sources; later also the results and the mean of every condition |
+| Scout | find other ways around failures, and what is worth doing next | what failed and what was tried, or the results and what the paper leaves open; findings in brief, the ideas so far |
 | Fact-checker | check each cited or measured claim of the draft | a batch of claims, each with only its cited sources' notes and closest passages, or the experiment records |
 
 Engineers start each task with a fresh memory and hand back a report, so a multi-hour build is a chain of short, focused conversations rather than one that keeps growing. A failed task (looping, six failed steps in a row) is reported to the lead with its last error and actions, and the lead plans a smaller step with a different approach. Failures never end the build: it keeps fixing until build time runs out, pausing between attempts (15 s, doubling to 5 min) after more than `--max-restarts` failures in a row, so a model or server outage is not hammered. When the model server itself is down or restarting, every agent waits for it together (up to 15 minutes, at most a third of the time left) instead of losing its task.
@@ -433,6 +488,7 @@ Engineers start each task with a fresh memory and hand back a report, so a multi
 | `results_review.json` | The skeptic's objections to the verdicts, each with what it quotes, its severity, and the experiment that would settle it |
 | `feedback.json` | Corrections for this run, from you (`/feedback`) and the fact-checker |
 | `iterations/<n>/`, `refinement.json` | Earlier iterations' papers and results; what the current refinement set out to fix |
+| `ideas.json`, `autopilot.json` | The run's ideas, each with its reason, plan, state, and what came of it; how far the run goes by itself |
 | `BENCHMARKS.md` | Live benchmark scoreboard |
 | `benchmarks/history.jsonl`, `benchmarks/latest.json` | Every benchmark run: status, metrics, output tail, trigger |
 | `hypotheses.json` | Hypotheses with experiment, baseline, metric, goal, citations |
@@ -443,7 +499,8 @@ Engineers start each task with a fresh memory and hand back a report, so a multi
 | `project/` | The code the engineer wrote (a git repository), with agen1's figure and statistics toolkits, `paperfigs.py` and `paperstats.py` |
 | `status.json` | Live status (phase, time left, workers, builder, benchmarks), then the final summary |
 | `summary.json` | Final metrics, schedule, rounds, tool usage, build results |
-| `activity.md` / `events.jsonl` | Human-readable and structured logs of every action, result, error, and intervention |
+| `activity.md` / `events.jsonl` | Human-readable and structured logs of every action, result, error, and intervention; `agen1 ui` reads the second |
+| `console.log` | What the process printed, for a run started in the browser |
 | `plan.json`, `state.json`, `sources.json` | Assignments, checkpointed evidence and notes, source metadata |
 | `materials/`, `materials.json` | Imported file snapshots and provenance |
 | `workspace/` | Downloaded PDFs and research-agent files |
@@ -456,6 +513,9 @@ Known secrets (environment variables named `*API_KEY*`, `*TOKEN*`, `*SECRET*`, `
 | --- | --- |
 | `agen1 [QUESTION] [options]` | The interactive session (see above) |
 | `agen1 run TOPIC [options]` | Start (or, with an existing `--run-dir`, resume) a session without the prompt |
+| `agen1 ui [FOLDER\|RUN_DIR] [--port N] [--no-open]` | The lab in your browser: every task, engineer, and step, live; start, stop, and steer runs |
+| `agen1 ideas RUN_DIR [--add TEXT] [--choose ID] [--dismiss ID] [--autopilot on\|suggest\|off]` | A run's ideas for what comes next, and how far it goes by itself |
+| `agen1 stop RUN_DIR` | Ask a run to stop and write its paper; a second time, to stop at once |
 | `agen1 watch RUN_DIR` | Live dashboard; `Ctrl+C` leaves it, the run continues |
 | `agen1 status RUN_DIR [--json]` | One-shot view of a run |
 | `agen1 bench RUN_DIR [--only NAME] [--in-place] [--clean] [--check] [--list]` | Run the benchmarks now |
@@ -467,7 +527,7 @@ Known secrets (environment variables named `*API_KEY*`, `*TOKEN*`, `*SECRET*`, `
 | `agen1 add-material --run-dir DIR --proposal/--material FILE` | Import files into a stopped run |
 | `agen1 doctor` | Check keys, optional features, and model connectivity |
 
-Main `run` options: `--hours`/`--seconds`, `--research-time`, `--refine [FOCUS]` and `--write-only` (with `--run-dir`), `--build`, `--research-only`, `--browser auto|show|off`, `--hypothesis`, `--max-hypotheses`, `--follow-ups`, `--command-timeout`, `--bench-interval`, `--base-url`, `--model`, `--workers`, `--llm-concurrency`, `--request-timeout`, `--stall-seconds`, `--max-restarts`, `--no-reasoning`, `--context-limit`, `--compact-at`, `--context-chars`, `--max-output-tokens`, `--max-tokens`, `--access full|restricted` (default full: research agents also get a shell, and file tools reach what the sandbox allows), `--sandbox auto|on|off`, `--allow-read PATH`, `--memory*`, `--verbose`, `--demo`. See `agen1 run --help`.
+Main `run` options: `--hours`/`--seconds`, `--research-time`, `--autopilot on|suggest|off`, `--refine [FOCUS|IDEA]`, `--next` and `--write-only` (with `--run-dir`), `--build`, `--research-only`, `--browser auto|show|off`, `--hypothesis`, `--max-hypotheses`, `--follow-ups`, `--command-timeout`, `--bench-interval`, `--base-url`, `--model`, `--workers`, `--llm-concurrency`, `--request-timeout`, `--stall-seconds`, `--max-restarts`, `--no-reasoning`, `--context-limit`, `--compact-at`, `--context-chars`, `--max-output-tokens`, `--max-tokens`, `--access full|restricted` (default full: research agents also get a shell, and file tools reach what the sandbox allows), `--sandbox auto|on|off`, `--allow-read PATH`, `--memory*`, `--verbose`, `--demo`. See `agen1 run --help`.
 
 Exit codes for `run`: `0` findings or results were recorded; `2` the session completed without any; `1` configuration or execution error. None certifies scientific quality.
 
@@ -494,4 +554,4 @@ The suite covers research, recovery, deadlines, materials, HTTP, and the build p
 
 `tests/test_browser.py` also drives the real browser when Electron is installed, and `tests/test_sandbox.py` the real sandbox where the computer has one; they skip that part otherwise, unless `AGEN1_TEST_ALL=1` is set, as in CI.
 
-Modules: `engine.py` (scheduling and research), `strategy.py` (what agen1 decides from the question, and planning by rule), `workplan.py` (the build's plan and the conditions of its steps), `criteria.py` (success criteria that test their hypothesis), `skeptic.py` (registered conditions, and the reviews of designs and results), `evidence.py` (outdated figures and tables, and faults in the data), `bench.py` (the `bench` command), `evaluate.py` (the `eval` command), `sandbox.py` (what agents' commands can reach), `standing.py` (kinds of sources), `paperstats.py` (the statistics toolkit copied into every project), `browser.py` and `browser_app/` (agen1's browser), `writer.py` (the paper, its notice and appendix, and the fact-check), `engine_base.py` (shared prompts and helpers), `context.py` (conversations, compaction, analyst digests), `builder.py` (hypotheses, lead, and engineers), `build_tools.py` (the engineers' tools), `build_shared.py` (build prompts and helpers), `benchmarks.py` (manifest, runs, scoreboard), `processes.py` (commands and background jobs), `memory.py` (mem0), `tools.py` (research tools), `network.py` (model client and HTTP), `storage.py` (evidence and logs), `dashboard.py` (`status`/`watch`), `cli.py`. `demo.py` is a synthetic transport for offline demos and tests.
+Modules: `engine.py` (scheduling and research), `strategy.py` (what agen1 decides from the question, and planning by rule), `workplan.py` (the build's plan and the conditions of its steps), `criteria.py` (success criteria that test their hypothesis), `skeptic.py` (registered conditions, and the reviews of designs and results), `evidence.py` (outdated figures and tables, and faults in the data), `bench.py` (the `bench` command), `evaluate.py` (the `eval` command), `sandbox.py` (what agents' commands can reach), `standing.py` (kinds of sources), `paperstats.py` (the statistics toolkit copied into every project), `browser.py` and `browser_app/` (agen1's browser), `writer.py` (the paper, its notice and appendix, and the fact-check), `engine_base.py` (shared prompts and helpers), `context.py` (conversations, compaction, analyst digests), `builder.py` (hypotheses, lead, and engineers), `build_tools.py` (the engineers' tools), `build_shared.py` (build prompts and helpers), `benchmarks.py` (manifest, runs, scoreboard), `processes.py` (commands and background jobs), `memory.py` (mem0), `tools.py` (research tools), `network.py` (model client and HTTP), `storage.py` (evidence and logs), `dashboard.py` (`status`/`watch`), `scout.py` (other ways, what comes next, and lessons), `ideas.py` (the list of ideas), `autopilot.py` (whether a run goes on), `activity.py` (the log as agents and their steps), `ui.py` and `ui_app/` (the page in your browser), `cli.py`. `demo.py` is a synthetic transport for offline demos and tests.

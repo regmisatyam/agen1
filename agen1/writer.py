@@ -88,7 +88,22 @@ class PaperWriter:
                 "benchmarks_measured_by_engine": report["benchmarks"], "builder_ended": report["builder"],
                 **({"integrity": integrity} if (integrity := self.integrity_payload()) else {}),
                 "project_files": report["files"][:60],
-                **({"earlier_iteration_results": self.refinement.get("results")} if self.refinement and self.refinement.get("results") else {})}
+                # An iteration that takes up an idea keeps every earlier result among its own.
+                **({"earlier_iteration_results": self.refinement["results"]} if self.refinement and self.refinement.get("results") and not self.refinement.get("idea") else {})}
+
+    def iteration_rules(self):
+        """What the writer must say about the iterations of the study; "" in the first."""
+        if not self.refinement:
+            return ""
+        n, idea = self.refinement["iteration"], self.refinement.get("idea")
+        if idea:
+            return (f" This paper reports the whole study after iteration {n}, which took up one more idea: {idea['title'].rstrip('.')}." + (f" The reason for it: {idea['why']}" if idea.get("why") else "")
+                    + " Write one paper about all of it, not an addition to an earlier one: in the Introduction say what the first results led to, in the Methodology what was added and why, in the "
+                    "Results report the new results beside the earlier ones, and in the Discussion say what the new ones change about the earlier conclusions. "
+                    "The conclusion answers the user's question from everything that was found.")
+        return (f" This paper reports iteration {n} of the study, refining iteration {n - 1}: "
+                "in the Introduction say what the earlier iteration found and left open, in the Methodology what changed and why, and in "
+                "the Results compare with earlier_iteration_results wherever the same hypothesis or benchmark was measured.")
 
     def integrity_payload(self):
         """What the writer must know about the experiments' integrity: what was registered before the
@@ -343,8 +358,9 @@ class PaperWriter:
                              + ("it left these objections open: " + " ".join(f"{f['hypothesis']}: {f['problem'].rstrip('.')}." for f in left) if left else "no serious objection is open")
                              + (" (`results_review.json`)." if not left else " (`results_review.json`)"))
         if self.refinement:
-            n = self.refinement["iteration"]
-            lines.append(f"- **Iteration:** {n}, refining iteration {n - 1}; its paper and results are in `iterations/{n - 1}/`.")
+            n, idea = self.refinement["iteration"], self.refinement.get("idea")
+            lines.append(f"- **Iteration:** {n}, " + (f"taking up {idea['id']}, {refine.whose(idea)}: {idea['title'].rstrip('.')}" if idea else f"refining iteration {n - 1}")
+                         + f"; the paper and results of iteration {n - 1} are in `iterations/{n - 1}/`.")
         if cited:
             known = self.store.state["sources"]
             lines.append(f"- **Sources cited:** {counted([known[sid] for sid in cited if sid in known])}.")
@@ -437,10 +453,7 @@ class PaperWriter:
                           + " The study plan gives the goal, the key questions (write them as RQ1, RQ2, ...), and the success criteria; answer every question, "
                           "and say plainly which ones the evidence leaves open. Corrections list mistakes earlier drafts made: never repeat them. "
                           "A fact-checker will compare every cited sentence with its source's text, so state only what a source says, with its exact numbers."
-                          + (f" This paper reports iteration {self.refinement['iteration']} of the study, refining iteration {self.refinement['iteration'] - 1}: "
-                             "in the Introduction say what the earlier iteration found and left open, in the Methodology what changed and why, and in "
-                             "the Results compare with earlier_iteration_results wherever the same hypothesis or benchmark was measured."
-                             if self.refinement else "")
+                          + self.iteration_rules()
                           + experiment_rules + figure_rules)
                 # The paper must draw on every saved finding, not just the latest ones. Notes may
                 # use the rest of the model window: what the instructions and data leave, less the

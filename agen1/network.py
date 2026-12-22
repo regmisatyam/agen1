@@ -464,7 +464,7 @@ ARG_TYPES = {"offset": {"type": "integer"}, "limit": {"type": "integer"}, "tail"
              "timeout": {"type": "number"}, "seconds": {"type": "number"}, "target": {"type": "number"},
              "element": {"type": "integer"}, "submit": {"type": "boolean"}, "direction": {"type": "string", "enum": ["up", "down", "top", "bottom"]},
              "if_true": {"type": "number"}, "if_false": {"type": "number"}, "metrics": {"type": "object"},
-             "citations": {"type": "array", "items": {"type": "string"}}, "names": {"type": "array", "items": {"type": "string"}}}
+             **{name: {"type": "array", "items": {"type": "string"}} for name in ("citations", "names", "sources")}}
 # "- note(text: str, citations: list[str], quote: str = ""): save a finding ...", as tool lists in prompts
 # read, or several tools sharing a line: "- search_web(query: str), fetch_page(url: str): look up ...".
 TOOL_LINE = re.compile(r"^- ((?:\w+\([^()]*\)(?:, )?)+): (.+)$", re.M)

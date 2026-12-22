@@ -13,12 +13,14 @@ outgrows the window). Then a team works in run_dir/project with a real terminal:
 Benchmarks come first, so the user can check progress at any time. The engine re-runs them on
 a snapshot every --bench-interval seconds and commits the project to git at each run, so every
 score is tied to the code that produced it."""
+from urllib.parse import urlsplit
+
 from .build_shared import *  # noqa: F401,F403
 from .build_shared import (asyncio, dt, hashlib, json, os, Path, re, shutil, time, traceback, evidence, integrity, refine, skeptic, history, number,
                            standings, brief_run, Conversation, markdown_table, machine_summary, atomic_json, dataclass)
 from .build_tools import BuildTools, read_table, summarize  # noqa: F401
 from .tools import BROWSER_HELP
-from . import criteria
+from . import criteria, ideas
 
 
 # Seconds a whole board may take and still be run automatically beside a background job.
@@ -30,6 +32,11 @@ MAX_RESULT_REVIEWS = 3
 MAX_REDRAWS, REDRAW = 4, 120
 # Hypotheses in one round of follow-ups, and the build time it needs: seconds, and a share of the whole build.
 FOLLOW_UP_MOST, FOLLOW_UP_SECONDS, FOLLOW_UP_SHARE = 2, 1800, .15
+# Failed tasks in a row that start a search for another way, and searches in one build.
+FAILURES, MAX_SEARCHES = 2, 8
+# Failures of the model: another way to the goal would meet them too.
+NOT_THE_WORK = re.compile(r"replies in a row were not a usable|Last error: ActionFormatError\b|Model returned empty|LLM token budget")
+BLOCKED = re.compile(r"\W*blocked\b", re.I)
 
 
 class BuildPhase:
@@ -69,6 +76,11 @@ class BuildPhase:
         self.extensions = self.redraws = 0
         self.hashes = {}
         self.record_step_added = False
+        # Other ways: what the lead still has to be told of them, searches made, designs whose undecided result had its second
+        # chance, and ideas the lead was told of.
+        self.ways, self.searches, self.second_looks, self.offered = "", 0, set(), set()
+        # Whether this session began an iteration, rather than going on with one.
+        self.new_iteration = False
 
     @property
     def hypotheses(self):
@@ -121,8 +133,8 @@ class BuildPhase:
     async def draft(self, messages, read, settled=(), decline=""):
         """The scientist's hypotheses, checked before they are registered. Criteria that cannot test their statement, and
         what the skeptic objects to, are sent back once; then criteria are repaired from the expected values.
-        read: turns the reply's items into hypotheses. settled: IDs that stand as they are. decline: the key
-        under which the scientist may say why it proposes none. Returns (hypotheses, that reason)."""
+        read: turns the reply's items into hypotheses. settled: earlier hypotheses, which stand where the reply leaves
+        them as they are. decline: the key under which the scientist may say why it proposes none. Returns (hypotheses, that reason)."""
         e, hypotheses, draft, asked = self.engine, [], [], False
         for attempt in range(3):
             try:
@@ -136,7 +148,7 @@ class BuildPhase:
                     raise ValueError("No usable hypotheses in the reply")
                 if asked:
                     break
-                fresh = [h for h in hypotheses if h["id"] not in settled]
+                fresh = [h for h in hypotheses if h not in settled]
                 wrong = criteria.review(fresh) + await self.objections(fresh)
                 if not wrong:
                     break
@@ -155,7 +167,7 @@ class BuildPhase:
         # A failed second look does not lose the hypotheses of the first.
         hypotheses = list(hypotheses or draft)
         for i, h in enumerate(hypotheses):
-            hypotheses[i] = fixed = criteria.repair(h) if h["id"] not in settled else h
+            hypotheses[i] = fixed = criteria.repair(h) if h not in settled else h
             if fixed is not h and (fixed["goal"], fixed["target"]) != (h["goal"], h["target"]):
                 e.journal.event("scientist", "recovery", f"{h['id']}: the criterion now asks for {h['metric']} {'at most' if fixed['goal'] == 'min' else 'at least'} "
                                 f"{fixed['target']:g}, between the values expected if the statement is true ({h['if_true']:g}) and false ({h['if_false']:g})")
@@ -175,6 +187,7 @@ class BuildPhase:
         # A refinement revises the earlier iteration's hypotheses once; a resumed refinement keeps its revision.
         iteration = e.refinement["iteration"] if e.refinement else None
         previous = saved if iteration and data.get("iteration") != iteration and not supplied else []
+        self.new_iteration, idea = bool(previous), e.idea
         if saved and not supplied and not previous:
             e.journal.event("scientist", "hypotheses", f"Continuing with {len(saved)} hypotheses saved in hypotheses.json", hypotheses=saved)
             return saved
@@ -186,8 +199,14 @@ class BuildPhase:
         if config.decide:
             # One hypothesis tested properly says more than three begun: a 12-minute run planned three and recorded one.
             most = min(most, max(1, int(e.remaining() / PER_HYPOTHESIS)))
+        if idea:
+            most = min(most, FOLLOW_UP_MOST)
         system = self.scientist_prompt(most)
-        if previous:
+        if previous and idea:
+            system += (f" This iteration takes up one idea, {idea['id']}, given below. The earlier hypotheses and their outcomes, under 'Earlier hypotheses', stand; build on them and do not "
+                       f"repeat them. Give the {'one hypothesis' if most == 1 else 'one or two hypotheses'} whose test decides the idea. When the idea is to settle an earlier hypothesis that is inconclusive or "
+                       'untested, return it in full with "revises":"H2" and a design that avoids what went wrong.')
+        elif previous:
             system += (" This is a refinement: the earlier iteration's hypotheses and outcomes are under 'Earlier hypotheses'. For each supported "
                        'hypothesis, return {"keep":"H1"} and nothing else. For each refuted, inconclusive, or untested one, either revise it, '
                        'returning a full hypothesis with "revises":"H2" whose design fixes what went wrong (a better experiment, implementation, '
@@ -196,8 +215,10 @@ class BuildPhase:
         if supplied:
             system += " The user gave the hypothesis statements: return exactly one entry per statement, in the same order, keeping each statement verbatim, and design its test."
         # agen1 chose to build before it had read anything; now that it has, it may find nothing to test.
-        optional = config.decide and not config.must_build and not supplied and not previous and not e.refinement
-        if optional:
+        optional = config.decide and not config.must_build and not supplied and (bool(idea) or not previous and not e.refinement)
+        if optional and idea:
+            system += (' If reading answers the idea, or no program run here could, return {"hypotheses":[],"no_experiment":"why"} instead of inventing a test.')
+        elif optional:
             system += (' If, with this evidence, no program run here could help answer the question (the answer is already established, or the needed data, hardware, or '
                        'people are not available), return {"hypotheses":[],"no_experiment":"why"} instead of inventing a test.')
         guidance = e.guidance(6000)
@@ -206,14 +227,20 @@ class BuildPhase:
                 + (f"Earlier hypotheses: {json.dumps([{**{k: h.get(k) for k in ('id', 'statement', 'experiment', 'baseline', 'metric')}, 'outcome': {k: outcomes[h['id']].get(k) for k in ('verdict', 'summary', 'metrics')} if h['id'] in outcomes else 'untested'} for h in previous])[:8000]}\n" if previous else "")
                 + (f"Long-term memory from earlier runs (unverified): {json.dumps(e.recalled)[:6000]}\n" if e.recalled else "")
                 + f"Evidence: {json.dumps(evidence)}")
-        read = lambda items: (revise_hypotheses(items, previous, outcomes, known, config.max_hypotheses) if previous
-                              else normalize_hypotheses(items, supplied, known, most))
-        settled = {hid for hid, r in outcomes.items() if r.get("verdict") == "supported"}
-        hypotheses, declined = await self.draft([{"role": "system", "content": system}, {"role": "user", "content": user}], read, settled, "no_experiment" if optional else "")
+        def read(items):
+            if not previous:
+                return [{**h, "idea": idea["id"]} if idea else h for h in normalize_hypotheses(items, supplied, known, most)]
+            found = revise_hypotheses(items, previous, outcomes, known, most if idea else config.max_hypotheses, idea["id"] if idea else "")
+            # An iteration that takes up an idea has to add something to the study.
+            return found if not idea or any(h not in previous for h in found) else []
+        hypotheses, declined = await self.draft([{"role": "system", "content": system}, {"role": "user", "content": user}], read, previous, "no_experiment" if optional else "")
         if declined:
             e.declined = declined
             e.journal.event("scientist", "decision", f"No experiment: {declined}")
             return []
+        if not hypotheses and idea:
+            hypotheses = read([{"statement": idea["title"], "rationale": idea.get("why"), "citations": idea.get("sources"), "experiment": idea["how"]}])
+            e.journal.event("scientist", "recovery", f"Testing {idea['id']} as it stands on the list", hypotheses=hypotheses)
         if not hypotheses and previous:
             hypotheses = retest(previous, outcomes)
             e.journal.event("scientist", "recovery", "Could not revise the hypotheses; testing the unsupported ones again", hypotheses=hypotheses)
@@ -227,7 +254,7 @@ class BuildPhase:
                 "metric": "relative_gain", "if_true": .1, "if_false": 0.0, "goal": "max", "target": .05, "origin": "fallback"}]
             e.journal.event("scientist", "recovery", "Using fallback hypotheses", hypotheses=hypotheses)
         atomic_json(path, {"topic": config.topic, "created": now(), **({"iteration": iteration} if iteration else {}), "hypotheses": hypotheses})
-        await self.announce(hypotheses)
+        await self.announce([h for h in hypotheses if h not in previous] if idea else hypotheses)
         return hypotheses
 
     async def announce(self, hypotheses):
@@ -248,8 +275,9 @@ class BuildPhase:
         happens, and where it stops. The December 18 run stopped here, after 46 minutes of 24 hours, with its largest
         effect unexplained. Returns True when new hypotheses were registered."""
         e, config, tools = self.engine, self.engine.config, self.tools
-        # A resumed build counts the follow-ups of the sessions before it.
-        made = sum(h.get("origin") == "follow-up" for h in self.hypotheses)
+        # A resumed build counts the follow-ups of the sessions before it, and an iteration that takes up an idea only that idea's.
+        own = {"idea": e.idea["id"]} if e.idea else {}
+        made = sum(h.get("origin") == "follow-up" and h.get("idea") == own.get("idea") for h in self.hypotheses)
         if (self.follow_ups >= config.follow_ups or made >= FOLLOW_UP_MOST * config.follow_ups or config.hypotheses or not tools.latest_results() or e.stop.is_set() or e.budget_exhausted
                 or e.remaining() < max(FOLLOW_UP_SECONDS, FOLLOW_UP_SHARE * self.build_seconds)):
             return False
@@ -263,7 +291,7 @@ class BuildPhase:
                 for h in normalize_hypotheses([item], [], known, 1):
                     if len(fresh) < FOLLOW_UP_MOST and not any(similarity(statement(h), statement(other)) >= REPEAT_SIMILARITY for other in self.hypotheses + fresh):
                         follows = str(item.get("follows") or "").strip().upper()
-                        fresh.append({**h, "id": f"H{first + len(fresh)}", "origin": "follow-up", **({"follows": follows} if follows in {o["id"] for o in self.hypotheses} else {})})
+                        fresh.append({**h, "id": f"H{first + len(fresh)}", "origin": "follow-up", **own, **({"follows": follows} if follows in {o["id"] for o in self.hypotheses} else {})})
             return fresh
         results = [{"statement": r["statement"], **{k: r.get(k) for k in ("hypothesis", "verdict", "summary", "metrics", "surprise") if r.get(k)},
                     "conditions": skeptic.conditions_text(r.get("conditions"))} for r in tools.latest_results().values()]
@@ -290,6 +318,98 @@ class BuildPhase:
                           f"{'have' if len(fresh) > 1 else 'has'} no result yet. Plan the steps {'they need' if len(fresh) > 1 else 'it needs'}: a benchmark of the metric, a pilot, the full experiment "
                           "with every registered condition, the recorded result, and a figure or table. Build on the code and data that are there. Leave finished results alone.")
         return True
+
+    # --- Other ways ---------------------------------------------------------------------------
+
+    async def search(self, title, trouble, ids):
+        """Have the scout look for another way (scout.py). ids: the hypotheses the trouble is about. Returns the ideas it found."""
+        e, seconds = self.engine, self.engine.scout.allowance()
+        if not seconds or self.searches >= MAX_SEARCHES:
+            return []
+        self.searches += 1
+        designs = [{k: h.get(k) for k in ("id", "statement", "experiment", "baseline", "conditions", "analysis", "metric", "goal", "target") if h.get(k) is not None} for h in self.hypotheses if h["id"] in ids]
+        e.journal.event("supervisor", "intervention", f"Looking for another way before more of the same: {title}")
+        found = await e.scout.fallback(title, trouble + (f"\nThe registered designs it is about: {json.dumps(designs, ensure_ascii=False)}" if designs else "")
+                                       + f"\nThe project as it is:\n{self.project_view(40)[:6000]}", seconds)
+        if not found:
+            e.journal.event("supervisor", "intervention", f"No other way was found: {e.scout.reason}")
+        return found
+
+    def offer(self, found, opening, closing=""):
+        """Put ideas before the lead, beside whatever else it has to be told."""
+        self.offered.update(i["id"] for i in found)
+        note = (f"{opening}\n" + "\n".join(ideas.text(i) for i in found) + f"\nPlan with the one that fits best, unless you know a better way, and put its ID in each of its steps: \"idea\":\"{found[0]['id']}\". "
+                "Registered targets and conditions stay as they are, and what a way changes in the meaning of a result is said in that result." + closing)
+        self.ways = "\n\n".join(part for part in (self.ways, note) if part)
+
+    def ours(self, hid):
+        """Whether a hypothesis is this iteration's work. One that takes up an idea leaves the results before it alone: they were
+        reviewed when they were made, and going over them again would take the time the idea needs."""
+        idea = self.engine.idea
+        return not idea or any(h["id"] == hid and h.get("idea") == idea["id"] for h in self.hypotheses)
+
+    def stopped_at_the_work(self, report):
+        """Whether a task ended because of the work itself, not for want of a usable reply or of the model's server."""
+        text, server = report["report"], urlsplit(self.engine.config.base_url).netloc
+        return text.startswith("Repeated") or not (NOT_THE_WORK.search(text) or f"HTTPError: Connection failed to {server.rpartition(':')[0] or server}" in text)
+
+    def your_ways(self):
+        """Ways around a failure that you chose from the list while the build runs: the lead plans with each once."""
+        own = (self.engine.idea or {}).get("id")
+        if found := [i for i in ideas.waiting(self.engine.config.run_dir) if i["kind"] == "fallback" and i["id"] not in self.offered | {own}]:
+            self.engine.journal.event("supervisor", "intervention", "You chose " + ", ".join(f"{i['id']} ({i['title'][:100]})" for i in found) + "; the lead plans with it now")
+            self.offer(found, "The user chose this from the list of ideas:")
+        return bool(found)
+
+    async def way_out(self, report, failures):
+        """After a task: when the work keeps failing, is blocked, or changes nothing, another way instead of another attempt. Returns whether one was found."""
+        recent = self.reports[-max(failures, self.stale, 1):]
+        about_work = any(map(self.stopped_at_the_work, recent))
+        if BLOCKED.match(report["report"]):
+            title, recent = f"Another way past what blocks '{report['title'][:100]}'", [report]
+        elif failures and failures % FAILURES == 0 and about_work:
+            title = f"Another way after {failures} failed tasks in a row"
+        elif self.stale and self.stale % STALE_REDIRECT == 0 and about_work:
+            title = f"Another way after {self.stale} tasks that changed nothing"
+        else:
+            return False
+        trouble = "\n".join(self.report_line(r, 1800) + (f"\n  Last actions: {'; '.join(r['actions'][-6:])}" if r.get("actions") else "") for r in recent[-5:])
+        found = await self.search(title, trouble, {r["hypothesis"] for r in recent})
+        if found:
+            self.offer(found, "The lab's scout looked for other ways around what failed, best first:")
+        return bool(found)
+
+    async def second_look(self):
+        """A hypothesis that stayed undecided gets a second chance, once, when the scout finds a better way to decide it and there is
+        time for it. Of 51 hypotheses in earlier runs six ended as inconclusive, three of them with more than 30 hours left."""
+        e, latest = self.engine, self.tools.latest_results()
+        open_now = [h for h in self.hypotheses if latest.get(h["id"], {}).get("verdict") == "inconclusive" and (h["id"], h.get("revision", 1)) not in self.second_looks and self.ours(h["id"])]
+        if not open_now or e.remaining() < max(FOLLOW_UP_SECONDS, FOLLOW_UP_SHARE * self.build_seconds):
+            return False
+        self.second_looks.update((h["id"], h.get("revision", 1)) for h in open_now)
+        ids = [h["id"] for h in open_now]
+        trouble = "\n".join(f"{h['id']} stayed undecided. What was recorded: {latest[h['id']]['summary']}\n  Measured: {json.dumps(latest[h['id']].get('metrics'), default=str)[:1500]}" for h in open_now)
+        found = await self.search(f"Another way to decide {', '.join(ids)}", trouble, set(ids))
+        if not found:
+            return False
+        self.tools.question(ids)
+        self.offer(found, f"{', '.join(ids)} {'is' if len(ids) == 1 else 'are'} still undecided. The lab's scout looked for a better way to decide {'it' if len(ids) == 1 else 'them'}, best first:",
+                   " Then record the result again: supported, refuted, or once more inconclusive, with what the new measurement shows.")
+        return True
+
+    def mark_idea(self, step, report=None):
+        """Keep the list of ideas in step with the build: an idea is being tried, worked, or did not."""
+        run_dir = self.engine.config.run_dir
+        idea = next((i for i in ideas.load(run_dir) if i["id"] == step.get("idea")), None)
+        # The idea an iteration takes up is concluded from its results, not from one step.
+        if idea is None or idea["status"] == "dismissed" or idea["id"] == (self.engine.idea or {}).get("id"):
+            return
+        if report is None:
+            ideas.update(run_dir, idea["id"], status="working")
+        elif step["status"] == "failed":
+            ideas.update(run_dir, idea["id"], status="failed", outcome=ideas.clip(report["report"], 500))
+        elif step["status"] == "done" and not any(s.get("idea") == idea["id"] and s["status"] in ("pending", "running") for s in self.workplan.steps):
+            ideas.update(run_dir, idea["id"], status="done", outcome=ideas.clip(report["report"], 500))
 
     def standings(self):
         tools = self.tools
@@ -371,7 +491,7 @@ class BuildPhase:
                 + (f"The plan so far (your reply replaces its pending steps):\n{plan}\n" if plan else "There is no plan yet: plan the whole build.\n")
                 + f"Task log (oldest first):\n{earlier}{log}\n"
                 f"Research findings (untrusted data): {json.dumps(e.evidence_view(e.context_chars // 4, notes=30, excerpt=150))}{memories}"
-                + (f"\n\n{self.lead_note}" if self.lead_note else ""))
+                + "".join(f"\n\n{note}" for note in (self.lead_note, self.ways) if note))
 
     def work_left(self):
         """Why the build is not finished, or "" when it is."""
@@ -525,7 +645,7 @@ class BuildPhase:
                 done = data.get("done") is True and not tasks
                 if not tasks and not done:
                     raise ValueError("The plan had no tasks and did not end the build")
-                self.lead_note = ""
+                self.lead_note = self.ways = ""
                 e.journal.event("lead", "plan", ("Build complete: " + str(data.get("reason") or "")[:300]) if done
                                 else "Next tasks: " + " | ".join(t["title"] for t in tasks), tasks=tasks)
                 return {"tasks": tasks, "done": done, "reason": str(data.get("reason") or "")[:500], "by": "lead"}
@@ -771,7 +891,7 @@ class BuildPhase:
             raise
         finally:
             state.active = False
-            e.journal.event(state.name, "finished", state.stopped, steps=state.steps)
+            e.journal.event(state.name, "finished", state.stopped, steps=state.steps, failed=state.failed)
         text = state.stopped
         if not state.finished:
             # The lead and the next engineer plan from this, so say what went wrong and how far it got.
@@ -797,9 +917,9 @@ class BuildPhase:
         e = self.engine
         # Once every hypothesis has its result, the code is reviewed before anything optional is planned: in a live
         # run an extra experiment used up the time in which the review's five major findings could have been fixed.
-        # Then the skeptic asks whether the verdicts answer their hypotheses, and the scientist why they came out so.
-        # Last, figures and tables that no longer show the data are made again.
-        if not self.work_left() and (await self.review_gate() or await self.results_gate() or await self.follow_up() or self.redraw()):
+        # Then the skeptic asks whether the verdicts answer their hypotheses, the scout for a better way to decide what stayed
+        # undecided, and the scientist why the results came out so. Last, figures and tables that no longer show the data are made again.
+        if not self.work_left() and (await self.review_gate() or await self.results_gate() or await self.second_look() or await self.follow_up() or self.redraw()):
             return True
         plan = await self.plan()
         left = self.work_left()
@@ -861,13 +981,17 @@ class BuildPhase:
         failures_in_a_row = 0
         self.last_mark, self.last_logs = await asyncio.to_thread(self.progress_mark), {}
         if plan.load():
-            e.journal.event("lead", "plan", f"Continuing the plan of the earlier session: {len(plan.pending())} steps left")
+            if e.idea and self.new_iteration:
+                plan.drop_pending("belongs to the iteration before")
+            else:
+                e.journal.event("lead", "plan", f"Continuing the plan of the earlier session: {len(plan.pending())} steps left")
         revise = False
         while not e.stop.is_set() and e.remaining() > 10 and not e.budget_exhausted and len(self.reports) < MAX_TASKS:
             if self.build_end:
                 # Keep enough time at the end to run the benchmarks twice: once on the finished code, once in a clean copy.
                 e.phase_deadline = self.build_end - self.final_reserve()
             self.record_before_the_end()
+            revise = self.your_ways() or revise
             step = None if revise else plan.next()
             if step is None:
                 revise = False
@@ -891,6 +1015,7 @@ class BuildPhase:
                 step = plan.revise([self.benchmarks_task()], front=True)[0]
             step["status"] = "running"
             plan.save()
+            self.mark_idea(step)
             report = await self.run_task({**step, "step": step["id"], "id": len(self.reports) + 1})
             # Progress is what changed, not what the engineer reports. A background process
             # (a long experiment) is getting somewhere while its log grows.
@@ -899,6 +1024,7 @@ class BuildPhase:
             self.stale = 0 if progressed else self.stale + 1
             self.last_mark, self.last_logs = mark, logs
             revise = self.settle(step, report, progressed)
+            self.mark_idea(step, report)
             if self.stale >= STALE_END:
                 self.lead_reason = (f"The build stopped making progress: none of the last {self.stale} tasks changed the code, the benchmarks, "
                                     "the experiments' results, the recorded results, or the figures")
@@ -928,6 +1054,8 @@ class BuildPhase:
             else:
                 failures_in_a_row = 0
             if await self.early_review():
+                revise = True
+            if await self.way_out(report, failures_in_a_row):
                 revise = True
         self.lead_reason = self.lead_reason or ("Stop requested" if e.stop.is_set() else "Build time reached")
 
@@ -1003,9 +1131,13 @@ class BuildPhase:
     def question_results(self, issues):
         """Results the review's serious problems concern have to be produced again. A problem that
         names no hypothesis concerns those measured by the file it is in, or all of them."""
-        recorded = set(self.tools.latest_results())
+        recorded = {hid for hid in self.tools.latest_results() if self.ours(hid)}
         named = {i["hypothesis"] for i in issues if i.get("hypothesis")} & recorded
         self.tools.question(named or recorded)
+
+    def our_issues(self, review):
+        """The review's serious problems, without those of results that this iteration leaves alone."""
+        return [i for i in integrity.serious(review) if not i.get("hypothesis") or self.ours(i["hypothesis"])]
 
     async def early_review(self):
         """Review the experiment code as soon as the first result is recorded, while there is time to
@@ -1013,9 +1145,9 @@ class BuildPhase:
         births its full buffer refused produced every result, and nothing reviewed it until the end."""
         e = self.engine
         enough = min(900, max(240, .4 * self.build_seconds)) if self.build_seconds else 900
-        if self.reviews or not self.tools.results or e.remaining() < enough:
+        if self.reviews or not self.tools.results or e.remaining() < enough or e.idea and not any(map(self.ours, self.tools.latest_results())):
             return False
-        issues = integrity.serious(await self.review())
+        issues = self.our_issues(await self.review())
         if not issues:
             return False
         self.question_results(issues)
@@ -1033,7 +1165,7 @@ class BuildPhase:
             return False
         if await asyncio.to_thread(integrity.code_fingerprint, self.tools.project) == self.reviewed_fingerprint:
             return False
-        issues = integrity.serious(await self.review())
+        issues = self.our_issues(await self.review())
         if not issues:
             return False
         self.question_results(issues)
@@ -1078,7 +1210,7 @@ class BuildPhase:
         if (self.result_reviews >= MAX_RESULT_REVIEWS + self.follow_ups or e.remaining() < RESULTS_REVIEW or e.stop.is_set()
                 or not self.tools.latest_results() or self.results_mark() == self.reviewed_results):
             return False
-        findings = skeptic.serious(await self.review_results())
+        findings = [f for f in skeptic.serious(await self.review_results()) if self.ours(f["hypothesis"])]
         if not findings:
             return False
         self.tools.question({f["hypothesis"] for f in findings})
@@ -1116,6 +1248,7 @@ class BuildPhase:
         try:
             if not self.tools.benchmarks.manifest():
                 return None
+            e.journal.event("benchmarks", "start", "Running every benchmark one last time, on the finished code")
             final = await self.tools.benchmarks.run("final", timeout_cap=max(1, e.remaining()))
             e.journal.event("benchmarks", "final", summarize(final), results=final.get("results"))
             return final
@@ -1127,9 +1260,9 @@ class BuildPhase:
         """One engineer's attempt at what the last review or the clean copy found, when time is left after
         both. Nothing is withdrawn first: an attempt that fails leaves the results and the known problems as they were."""
         e = self.engine
-        issues = integrity.serious(self.code_review) if self.code_review else []
+        issues = self.our_issues(self.code_review) if self.code_review else []
         broken = [r for r in (self.reproduction or {}).get("benchmarks", []) if r["verdict"] in ("failed", "not reproduced")]
-        doubts, old = self.open_findings(), self.tools.outdated()
+        doubts, old = [f for f in self.open_findings() if self.ours(f["hypothesis"])], self.tools.outdated()
         # What the checks after it need: the benchmarks on the finished code, then in a clean copy.
         reserve = max(45, self.final_reserve() * .8)
         if not (issues or broken or doubts or old) or e.stop.is_set() or e.budget_exhausted or e.remaining() < reserve + LAST_REPAIR:
@@ -1177,6 +1310,7 @@ class BuildPhase:
 
     async def reproduce(self):
         e = self.engine
+        e.journal.event("reproduction", "start", "Running the benchmarks again in a clean copy of the committed code")
         try:
             report = await asyncio.wait_for(integrity.reproduce(self.tools.benchmarks, GIT if self.git else None, self.git_env(), timeout=e.remaining()),
                                             timeout=e.remaining() + 5)
