@@ -24,6 +24,8 @@ agen1 is an autonomous research lab that runs on your own model. Give it a quest
 - **Clean-copy re-run.** At the end, the benchmarks are re-run from the committed code with up to three seeds; all must agree. It's a re-run, not an independent replication.
 - **Automated code review.** A reviewer checks for leakage, hard-coded results, unfair baselines, statistical errors, and simulation bookkeeping bugs, and must quote the code it blames.
 - **Fact-checked draft.** Every cited sentence is compared with its source and corrected or removed if the source doesn't support it; anything left unsupported or unchecked is marked and reported.
+- **Figures and tables that match the data.** When a result changes, the figures and tables made from it are made again. A table that is still older than its data is left out of the paper.
+- **Faults in the data itself.** The engine finds test questions that are copies of a few, a baseline that changed under the same name, and long inputs the model never read in full. What is not fixed is stated in the paper.
 - **Outcomes that never vary** (e.g. a threshold every run passes) are flagged, and the paper must say that no conclusion follows from them.
 
 ## Figures chosen for the data

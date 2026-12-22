@@ -2,7 +2,7 @@
 figures, and tables. Shell commands run with the OS user's full permissions."""
 from .build_shared import *  # noqa: F401,F403
 from . import criteria
-from .build_shared import (asyncio, csv, io, json, os, Path, re, shutil, time, integrity, refine, skeptic, number, history,
+from .build_shared import (asyncio, csv, io, json, os, Path, re, shutil, time, evidence, integrity, refine, skeptic, number, history,
                            Benchmarks, Processes, command_env, machine_summary, run_command, atomic_json)
 
 
@@ -50,6 +50,7 @@ class BuildTools:
             self.artifacts = json.loads(self.artifacts_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.artifacts = []
+        self.outdated_cache, self.noticed_cache = (None, []), (None, [])
 
     def env(self):
         return command_env(self.project, {"AGEN1_BASE_URL": self.config.base_url, "AGEN1_MODEL": self.config.model})
@@ -104,6 +105,28 @@ class BuildTools:
         said = {hid: {c["condition"]: c["label"] for c in r.get("conditions") or [] if c["label"]} for hid, r in self.latest_results().items()}
         return {h["id"]: missing for h in self.hypotheses
                 if (missing := [c for c in skeptic.not_run(skeptic.measured_conditions(h, found)) if c not in said.get(h["id"], {})])}
+
+    def files_mark(self):
+        """Changes when the code, the saved results, or a registered figure or table changes."""
+        files = [*(self.project / "results").rglob("*"), *(self.project / a["source"] for a in self.artifacts if a.get("source"))]
+        return integrity.code_fingerprint(self.project), tuple(sorted((str(p), evidence.modified(p)) for p in files if p.suffix.lower() not in (".log", ".txt", ".pyc")))
+
+    def outdated(self):
+        """Registered figures and tables whose data has changed since they were made (evidence.outdated), read again only when a file changed."""
+        mark = (self.files_mark(), len(self.artifacts)) if self.artifacts else None
+        if self.outdated_cache[0] != mark:
+            before = json.dumps([a.get("made_from") for a in self.artifacts])
+            self.outdated_cache = (mark, evidence.outdated(self.project, self.artifacts, self.commands()) if mark else [])
+            if json.dumps([a.get("made_from") for a in self.artifacts]) != before:
+                atomic_json(self.artifacts_path, self.artifacts)
+        return self.outdated_cache[1]
+
+    def noticed(self):
+        """Faults in the data that the results rest on (evidence.faults), read again only when a file changed."""
+        mark = (self.files_mark(), [h["id"] for h in self.hypotheses])
+        if self.noticed_cache[0] != mark:
+            self.noticed_cache = (mark, evidence.faults(self.project, self.hypotheses))
+        return self.noticed_cache[1]
 
     def unsettled(self):
         """Hypotheses that still need a result: untested, or questioned by a review."""
@@ -363,6 +386,8 @@ class BuildTools:
         own = next((c["value"] for c in check["criteria"] if c["criterion"].startswith(f"{chosen['id']}'s own target")), metrics.get(chosen.get("metric")))
         surprise = criteria.surprise(chosen, own)
         idle = [skeptic.inert_line(i) for i in await asyncio.to_thread(skeptic.inert, self.project) if skeptic.concerns(i, chosen)]
+        moved = [evidence.drifted_line(i) for i in await asyncio.to_thread(evidence.drifted, self.project, chosen.get("conditions") or [])
+                 if any(skeptic.is_called(c, i["condition"]) for c in chosen.get("conditions") or [])]
         record = {"hypothesis": chosen["id"], "revision": chosen.get("revision", 1), "statement": chosen["statement"], "verdict": verdict,
                   "summary": integrity.mark_unverified(summary, unverified), "metrics": metrics, "provenance": provenance, "time": now(), "check": check,
                   # The benchmark standings at this moment, so the claim can be checked against measurements.
@@ -391,6 +416,7 @@ class BuildTools:
                 | ({"surprise": f"{surprise}. Before you finish, check the computation on one item by hand and look at each condition on its own. Then say in your report what "
                                  "explains it, and which small experiment would show that."} if surprise else {})
                 | ({"inert": "; ".join(idle[:3]) + ". Say so in the summary: the result shows that the manipulation did nothing here, not that the idea is wrong."} if idle else {})
+                | ({"changed_condition": "; ".join(moved[:2]) + ". " + evidence.ADVICE["drifted"] + " Say in the summary which version this result compares, and why it is the registered one."} if moved else {})
                 | ({"bound": "The paper will report this as a bound, not a value: " + "; ".join(integrity.edge_line(i) for i in edges[:4])} if edges else {}))
 
     def setup_text(self):
@@ -416,6 +442,8 @@ class BuildTools:
             entry = {"id": f"{kind}-{number}", "kind": kind, "source": relative}
             self.artifacts.append(entry)
         entry.update(caption=self.journal.clean(" ".join(caption.split())[:1000]), hypothesis=self.artifact_hypothesis(hypothesis), time=now())
+        # Remember the data it was made from.
+        self.outdated()
         return entry
 
     async def add_figure(self, path, caption, hypothesis=""):
@@ -449,8 +477,13 @@ class BuildTools:
         return {"registered": entry["id"], "preview": table[:1500], "progress": True}
 
     def refresh_artifacts(self):
-        """Pick up figures and tables changed since they were registered, so the paper shows the latest."""
+        """Pick up figures and tables changed since they were registered, so the paper shows the latest, and mark
+        those whose data has changed since they were made: the paper leaves such a table out, and says it of a figure."""
+        old = {item["id"]: item["changed"] for item in self.outdated()}
         for entry in self.artifacts:
+            entry.pop("outdated", None)
+            if entry["id"] in old:
+                entry["outdated"] = old[entry["id"]]
             source = self.project / entry["source"]
             try:
                 if entry["kind"] == "figure" and source.is_file():

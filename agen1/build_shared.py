@@ -16,7 +16,7 @@ import traceback
 from .benchmarks import LINKED_DIRS, MANIFEST, SKIPPED_DIRS, Benchmarks, as_number, brief as brief_run, history, number, standings
 from dataclasses import dataclass
 
-from . import integrity, refine, skeptic
+from . import evidence, integrity, refine, skeptic
 from .context import Conversation
 from .engine import FIGURE_GUIDE, FORMAT_ERROR_LIMIT, STOPWORDS, MAX_ACTIONS_PER_REPLY, NEXT_ACTION, PER_HYPOTHESIS, Worker, action_line, add_feedback, unusable_reply
 from .network import ActionFormatError, code_part_lines, extract_json, parse_actions, reply_chars, strip_reasoning
@@ -94,6 +94,9 @@ Method, as in a published paper:
 - Never write a statistical test, confidence interval, or crossover search yourself: paperstats.py in the project has them, tested, and needs nothing installed. `import paperstats as ps`, then ps.read (the raw CSVs), ps.pairs and ps.compare (paired or Welch t-test with a rank test, CI, and effect size), ps.ratio (a speedup with its CI), ps.proportions, ps.groups, ps.holm, ps.correlation, ps.fit (slopes and scaling exponents), ps.crossover and ps.best (from where a method wins, or the best setting, and whether the sweep's end cut the answer off), ps.table (the main results table), ps.save (results/<experiment>_stats.json). `python paperstats.py` lists them.
 - Two measurements are a pair only when they share the seed or the input: save that column (seed, item, trial) with every row and give it to ps.pairs. Measurements taken in shuffled order are not pairs because of their position; compare those with paired=False.
 - Sweep far enough that the answer falls inside the range: a crossover, threshold, or best setting at the smallest or largest value tested is only a bound. Start from the smallest value that makes sense, space the values evenly on a log scale, and when the answer lands on an end, test beyond it.
+- n counts distinct test items. Items made from a few templates or topics, the same but for a number, are copies: vary their content, or count one of each.
+- A text encoder or tokenizer drops what is past its limit without a warning (256 tokens with all-MiniLM-L6-v2, 512 with many others). Count the tokens of your inputs before the full run, save truncated_share and tokens_read_share with the results, and split long inputs into parts.
+- One name, one system. When what a condition does changes, a baseline above all, give it a new name and keep the registered one in the comparison. When a bug fix changes it, run every file that contains it again, then the scripts that make its tables and figures, or move the old files out of results/.
 - Sweep the variable the hypothesis is about (for example several context lengths), so the result can be plotted; add an ablation where a design choice matters.
 
 Figures and tables, as in a published paper:
@@ -137,7 +140,7 @@ How the plan works:
 - Plan everything still needed to bring every hypothesis to a recorded result, in order, usually 3 to 10 steps, each small enough for about 10 to 40 tool calls. Finished steps stay finished; leave them out. Your reply replaces all pending steps.
 - The engine runs the steps in order without asking you again. It asks for a revision when a step fails, when a review finds a problem, or when the plan has run out. Then change what the new facts require and keep the rest.
 - done_when lists conditions the engine checks itself: a file with data, a benchmark that reports a value, a recorded result, a registered figure or table, a command that exits with 0. Give every step at least one that is false now and true when the step is really done. A step whose conditions already hold is not run, so do not plan final checks, audits, or sign-offs.
-- When an earlier result has to be produced again, use kind "fix": its conditions then need evidence newer than the step.
+- When an earlier result, data file, figure, or table has to be produced again, use kind "fix", or say so in the title ("Re-run H1", "Regenerate the figures"): its conditions then need evidence newer than the step. Data that changes makes the figures and tables drawn from it outdated: plan them again after the last experiment, not before.
 Rules:
 - Benchmarks come first. If benchmarks.json is missing or broken, or a benchmark reports no_metric or fail, the first step fixes the benchmarks. Every hypothesis needs a benchmark that reports the hypothesis's own metric.
 - Build on the reports: do not repeat finished work; after a failed step, plan a different approach or a smaller step. A step like two earlier ones is not run.

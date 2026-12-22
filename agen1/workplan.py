@@ -10,7 +10,9 @@ import asyncio
 import json
 from pathlib import Path
 import re
+import time
 
+from . import evidence
 from .benchmarks import history, number
 from .processes import run_command
 from .storage import atomic_json
@@ -27,6 +29,17 @@ DATA_FILE = r"[\w./-]+\.(?:csv|tsv|jsonl?|py|png|svg|jpe?g|pdf|txt|log|md|npz|np
 # Steps that look at finished work instead of changing it.
 CEREMONY = re.compile(r"\b(final(?:ly|i[sz]e)?|verif\w+|sign-?off|close-?out|audit\w*|review\w*|confirm\w*|double-?check\w*|wrap-?up|"
                       r"hand-?off|summar\w+|sanity|checklist|status)\b", re.I)
+
+# Steps that make something again, whatever kind the lead gave them: "Regenerate figures and main table from fixed raw results".
+AGAIN = re.compile(r"\b(re-?(run\w*|generat\w+|comput\w+|calculat\w+|do|make|draw|plot|creat\w+|build|produc\w+|record|measur\w+|analy[sz]\w+|evaluat\w+|fresh|train\w*)|again|updat\w+|outdated)\b", re.I)
+# Where experiments write. A step that fixes code is done when the code works, not when a file has a new date.
+OUTPUTS = ("results/", "figures/")
+# Some systems stamp files a few milliseconds behind the clock.
+CLOCK = 50_000_000
+
+
+def makes_again(task):
+    return task.get("kind") == "fix" or bool(AGAIN.search(task.get("title") or ""))
 
 
 def parse_check(value):
@@ -148,7 +161,7 @@ class WorkPlan:
                           "instructions": task["instructions"], "depends_on": task.get("depends_on") or [], "done_when": task.get("done_when") or [],
                           "stated": bool(task.get("stated")), "status": "pending", "attempts": 0, "notes": [],
                           # Evidence older than this does not finish a step that redoes something.
-                          "baseline": self.baseline() if task.get("kind") == "fix" else None})
+                          "baseline": self.baseline() if makes_again(task) else None})
         known = {s["id"] for s in self.steps} | {s["id"] for s in added}
         for step in added:
             wanted = [renamed.get(str(d), str(d)) for d in step["depends_on"]]
@@ -179,11 +192,11 @@ class WorkPlan:
 
     def baseline(self):
         """What evidence exists now, to tell evidence made since."""
-        return {"results": len(self.tools.results), "runs": len(history(self.tools.config.run_dir))}
+        return {"results": len(self.tools.results), "runs": len(history(self.tools.config.run_dir)), "time": time.time_ns() - CLOCK}
 
     def state_of(self, check, step=None):
         """(met, detail) of one condition, from what is on disk. A command gives (None, ...): it has to be run."""
-        tools, since = self.tools, (step or {}).get("baseline") or {"results": 0, "runs": 0}
+        tools, since = self.tools, {"results": 0, "runs": 0, "time": 0} | ((step or {}).get("baseline") or {})
         kind = next(k for k in CHECK_KINDS if k in check)
         target = check[kind]
         if kind == "file":
@@ -191,6 +204,8 @@ class WorkPlan:
             found = [p for p in matches if p.is_file() and p.stat().st_size]
             if not found:
                 return False, f"{target} does not exist or is empty"
+            if target.removeprefix("./").startswith(OUTPUTS) and max(map(evidence.modified, found)) < since["time"]:
+                return False, f"{target} has not been written again since this step was planned"
             if rows := check.get("min_rows"):
                 with open(found[0], encoding="utf-8", errors="replace") as file:
                     have = max(0, sum(1 for line in file if line.strip()) - 1)
@@ -210,7 +225,13 @@ class WorkPlan:
         if kind in ("figure", "table"):
             if target is not True:
                 registered = [a for a in registered if target in (a["source"], a.get("hypothesis"), Path(a["source"]).name)]
-            return bool(registered), (f"{len(registered)} registered" if registered else f"no {kind} is registered" + (f" for {target}" if target is not True else ""))
+            if not registered:
+                return False, f"no {kind} is registered" + (f" for {target}" if target is not True else "")
+            old = {item["source"]: item for item in tools.outdated()}
+            if current := [a for a in registered if a["source"] not in old and evidence.modified(tools.project / a["source"]) >= since["time"]]:
+                return True, f"{len(current)} registered"
+            item = old.get(registered[0]["source"])
+            return False, evidence.outdated_line(item) if item else f"{registered[0]['source']} has not been made again since this step was planned"
         return None, describe(check)
 
     def unmet(self, step):
@@ -230,10 +251,19 @@ class WorkPlan:
             outcome.append({"check": describe(check), "met": bool(met), "detail": detail})
         return outcome
 
-    def worth_running(self, task, work_left):
-        """Whether a planned task would change anything: "" if so, else why it is not run."""
+    def up_to_date(self, check):
+        """Whether making this output again would give the same: it is newer than the data and the code it comes from."""
+        source = next((check[k] for k in ("file", "figure", "table") if isinstance(check.get(k), str)), "")
+        return bool(source) and evidence.up_to_date(self.tools.project, source, self.tools.commands())
+
+    def worth_running(self, task, work_left, after_change=False):
+        """Whether a planned task would change anything: "" if so, else why it is not run. after_change: an
+        earlier step of the same plan changes the code or the data, so what exists now will be out of date."""
         checks = task.get("done_when") or []
-        probe = {"done_when": checks, "baseline": self.baseline() if task.get("kind") == "fix" else None}
+        again = makes_again(task)
+        if again and task.get("kind") != "fix" and not after_change and task.get("stated") and checks and all(map(self.up_to_date, checks)):
+            return "what it would make again is newer than the data and the code it comes from"
+        probe = {"done_when": checks, "baseline": self.baseline() if again else None}
         states = [self.state_of(c, probe)[0] for c in checks]
         if task.get("stated") and states and all(state is True for state in states):
             return "its conditions already hold"

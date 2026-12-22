@@ -66,6 +66,7 @@ class PaperWriter:
             lines += ["", f"Reproduction: {text}."]
         for issue in (integrity.get("code_review") or {}).get("issues", []):
             lines.append(f"- Code review: {issue_line(issue)}")
+        lines += [f"- Fault in the data: {fault}." for fault in integrity.get("data_faults") or []]
         for finding in (integrity.get("results_review") or {}).get("findings", []):
             lines.append(f"- Results review: {finding_line(finding)}" + (" The result was recorded again after this." if finding.get("recorded_again") else ""))
         return lines
@@ -109,6 +110,7 @@ class PaperWriter:
                 **({"results_review": [{**{k: f.get(k) for k in ("hypothesis", "kind", "severity", "problem", "experiment")}, "result_recorded_again_since": f.get("recorded_again", False)}
                                        for f in doubts["findings"]]} if (doubts := data.get("results_review")) else {}),
                 **({"manipulations_that_changed_nothing": data["inert"]} if data.get("inert") else {}),
+                **({"faults_in_the_data": data["data_faults"]} if data.get("data_faults") else {}),
                 **({"outcomes_that_never_vary": data["flat_outcomes"]} if data.get("flat_outcomes") else {})}
 
     def paper_artifacts(self):
@@ -117,6 +119,10 @@ class PaperWriter:
         report = self.build_report or {}
         figures, tables = [], []
         for item in report.get("artifacts") or []:
+            if old := ", ".join((item.get("outdated") or [])[:4]):
+                if item["kind"] == "table":
+                    continue  # Its numbers would be quoted. The appendix says that it was left out.
+                item = {**item, "caption": f"{item['caption'].rstrip('.')}. Drawn before {old} last changed, so it may not show the final numbers."}
             if item["kind"] == "figure" and (self.config.run_dir / item.get("file", "")).is_file():
                 figures.append({"caption": item["caption"], "file": item["file"], "hypothesis": item.get("hypothesis"), "made_by": "build agent"})
             elif item["kind"] == "table" and item.get("markdown"):
@@ -312,12 +318,14 @@ class PaperWriter:
             deviations = registration.get("deviations") or []
             if registration.get("hypotheses") or registration.get("benchmarks"):
                 looser = sum(d.get("direction") == "looser" for d in deviations)
+                questioned = [hid for hid, check in (integrity.get("checks") or {}).items() if check.get("questioned")]
                 registered, criteria = len(registration.get("hypotheses", [])), len(registration.get("benchmarks", {}))
                 lines.append(f"- **Pre-registration:** {registered} {'hypothesis was' if registered == 1 else 'hypotheses were'} registered with metric, goal, "
                              f"target, baseline, and analysis plan before the experiments, and {criteria} benchmark {'criterion' if criteria == 1 else 'criteria'} "
                              f"at the first measured value (`preregistration.json`); "
                              + (f"{plural(len(deviations), 'deviation')} recorded afterwards" + (f", {looser} of them looser" if looser else "")
-                                + "; benchmarks were judged by the registered criteria." if deviations else "no deviations.")
+                                + "; benchmarks were judged by the registered criteria." if deviations else "no criterion was changed afterwards.")
+                             + (f" The results review does not accept the verdict{'s' if len(questioned) > 1 else ''} on {', '.join(questioned)} (see below)." if questioned else "")
                              + (f" {', '.join(later)} {'was' if len(later) == 1 else 'were'} added after the first results, to explain them, and registered before "
                                 f"{'its' if len(later) == 1 else 'their'} own experiments." if (later := [h["id"] for h in report["hypotheses"] if h.get("origin") == "follow-up"]) else "")
                              + "".join(f" Registered for {d['hypothesis']} but never run: {', '.join(d['not_run'])}." for d in deviations if d.get("not_run"))
@@ -345,6 +353,11 @@ class PaperWriter:
                          f"sources and the experiment records: {check['supported']} supported, {check['corrected']} corrected, {check['removed']} removed"
                          + (f", {check['kept']} kept and marked unsupported" if check.get("kept") else "")
                          + (f"; {check['unchecked']} not checked" if check.get("unchecked") else "") + " (`verification.json`).")
+        lines += [f"- **Fault in the data:** {fault}." for fault in ((report or {}).get("integrity") or {}).get("data_faults") or []]
+        for item in (report or {}).get("artifacts") or []:
+            if item.get("outdated") and item["kind"] == "table":
+                lines.append(f"- **Left out:** {item['caption'].rstrip('.')}" + (f" ({item['hypothesis']})" if item.get("hypothesis") else "")
+                             + f": it was made before {', '.join(item['outdated'][:4])} changed, and not made again.")
         for item in self.left_out:
             lines.append(f"- **Left out:** {item['caption'].rstrip('.')}" + (f" ({item['hypothesis']})" if item.get("hypothesis") else "") + f": {item['reason']}")
         if not lines:
@@ -396,7 +409,8 @@ class PaperWriter:
                 catalog_json = json.dumps(catalog)[:max(16000, self.context_chars // 10)] if catalog else ""
                 figure_rules = (" Figures and tables are supplied under 'Figures and tables'. Place each where it belongs, mostly in the Results, by writing its "
                                 "marker, such as [[F1]], alone on its own line, and refer to it in the text by its label (Fig. 1, Table I), saying what it shows. "
-                                "Do not write captions, image links, or copies of those tables; they are inserted from the markers." if catalog else "")
+                                "Do not write captions, image links, or copies of those tables; they are inserted from the markers. "
+                                "Take no number from a figure whose caption says that it may not show the final ones." if catalog else "")
                 experiment_rules = (" The Experiments data comes from an autonomous build agent that wrote and ran code. Report only numbers present in it or in the supplied tables, naming the benchmark or hypothesis ID each comes from; benchmark values were measured by the engine, while recorded results are the agent's own summaries. Report n, confidence intervals, and p-values where they were measured, and say plainly where they were not. Where a comparison has fewer than five runs or samples per condition, do not report p-values, confidence intervals, or significance for it: give the individual values and say the sample is too small for statistics. Give each hypothesis its recorded verdict; a hypothesis without a recorded result was not tested, so say so. Do not claim more than the measurements show, and describe failed or inconclusive experiments plainly. Mention that the code is in project/ and every benchmark run is logged in benchmarks/history.jsonl. "
                                     "The 'integrity' data comes from the engine, not the agent: the criteria registered before the results, every deviation from them, "
                                     "each verdict's check against those criteria, a re-run of the benchmarks in a clean copy of the code with other seeds (a re-run on the same machine: never call it an independent replication), and a code "
@@ -410,7 +424,10 @@ class PaperWriter:
                                     "Beside a combined number, give the value of every condition it was made from, and never let a mean over several systems stand for one of them. "
                                     "Where registered_conditions says NOT MEASURED, the registered comparison was not made: say which condition is missing, and draw no verdict. "
                                     "A surprise is an effect opposite to the prediction or far beyond it: put it in the abstract, and give an explanation only where a measurement or "
-                                    "a source shows it; otherwise call it unexplained. results_review holds a skeptic's objections: where one is serious and the result was not recorded "
+                                    "a source shows it; otherwise call it unexplained. faults_in_the_data were found by the engine in the saved results themselves: state each one beside "
+                                    "every result that rests on it, and in the abstract when a main result does. Where test items are copies, n is the number of distinct ones, and you report "
+                                    "no confidence interval or p-value from them. Where a condition has different outcomes in different files, say which version a number comes from, and "
+                                    "never compare across versions. Where inputs were cut off, say that the result holds for the part that was read. results_review holds a skeptic's objections: where one is serious and the result was not recorded "
                                     "again since, state it beside the verdict, and do not present the verdict as the answer. A hypothesis whose origin is follow-up was formed after "
                                     "the earlier results, to explain them, and registered before its own experiment: say so. 'Refuted' means that the registered statement failed under the "
                                     "conditions tested, not that the opposite is proven. Before you explain a result, look up what the evidence says about exactly these systems. Compare "

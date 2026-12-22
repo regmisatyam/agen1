@@ -206,6 +206,8 @@ def outcomes(run_dir):
         if finding.get("severity") in ("critical", "major") and not finding.get("recorded_again"):
             unsuccessful.append(f"The results review does not accept {finding.get('hypothesis')}'s verdict: {str(finding.get('problem'))[:400]}"
                                 + (f" What would settle it: {str(finding['experiment'])[:400]}" if finding.get("experiment") else ""))
+    unsuccessful += [f"Fault in the data: {fault[:500]}" for fault in (build.get("integrity") or {}).get("data_faults") or []]
+    unsuccessful += [f"{a.get('id')} ({a.get('source')}) is older than its data, {', '.join(a['outdated'][:4])}, and was not made again" for a in build.get("artifacts") or [] if a.get("outdated")]
     for issue in (verification.get("issues") or [])[:8]:
         unsuccessful.append(f"Fact-check: the claim \"{str(issue.get('claim'))[:240]}\" was {issue.get('verdict')}: {str(issue.get('problem'))[:240]}")
     failed = [f"{t.get('title', '')[:100]}: {str(t.get('report', ''))[:400]}" for t in build.get("tasks") or [] if t.get("outcome") == "failed"][-6:]

@@ -14,7 +14,7 @@ Benchmarks come first, so the user can check progress at any time. The engine re
 a snapshot every --bench-interval seconds and commits the project to git at each run, so every
 score is tied to the code that produced it."""
 from .build_shared import *  # noqa: F401,F403
-from .build_shared import (asyncio, dt, hashlib, json, os, Path, re, shutil, time, traceback, integrity, refine, skeptic, history, number,
+from .build_shared import (asyncio, dt, hashlib, json, os, Path, re, shutil, time, traceback, evidence, integrity, refine, skeptic, history, number,
                            standings, brief_run, Conversation, markdown_table, machine_summary, atomic_json, dataclass)
 from .build_tools import BuildTools, read_table, summarize  # noqa: F401
 from .tools import BROWSER_HELP
@@ -26,6 +26,8 @@ BUSY_BOARD = 60
 # Least build time, in seconds, for the skeptic's look at the designs, and for its findings on the results to be acted on.
 DESIGN_REVIEW, RESULTS_REVIEW = 600, 300
 MAX_RESULT_REVIEWS = 3
+# Times the engine has the outdated figures and tables made again, and the least build time for it, in seconds.
+MAX_REDRAWS, REDRAW = 4, 120
 # Hypotheses in one round of follow-ups, and the build time it needs: seconds, and a share of the whole build.
 FOLLOW_UP_MOST, FOLLOW_UP_SECONDS, FOLLOW_UP_SHARE = 2, 1800, .15
 
@@ -64,7 +66,7 @@ class BuildPhase:
         self.held = None
         self.flat_cache, self.missing_cache = (None, []), (None, {})
         self.workplan = WorkPlan(engine.config.run_dir, self.tools)
-        self.extensions = 0
+        self.extensions = self.redraws = 0
         self.hashes = {}
         self.record_step_added = False
 
@@ -320,8 +322,10 @@ class BuildPhase:
                 + (f"Registered conditions that nothing saved so far measures: {json.dumps(missing, ensure_ascii=False)}\n" if (missing := self.missing_conditions()) else "")
                 + (f"Outcomes that never vary in the saved results (fix the design, or report them as uninformative):\n"
                    + "\n".join("- " + integrity.flat_line(item) for item in flat) + "\n" if (flat := self.flat_outcomes()[:6]) else "")
-                + 
-                f"Project files ({len(files)}{'+' if more else ''}): {json.dumps(files)}")
+                + ("Figures and tables to make again, because their data has changed:\n" + "\n".join("- " + line for line in evidence.outdated_lines(old)[:8]) + "\n" if (old := tools.outdated()) else "")
+                + ("Faults the engine found in the data that results rest on (fix them before running more on it; the paper will state those that are left):\n"
+                   + evidence.advice(faults) + "\n" if (faults := tools.noticed()) else "")
+                + f"Project files ({len(files)}{'+' if more else ''}): {json.dumps(files)}")
 
     def result_stamps(self):
         """Changes when a file the experiments saved changes."""
@@ -430,7 +434,8 @@ class BuildPhase:
         """The planned tasks that would change something; the lead is told about the rest."""
         kept, idle, left = [], [], self.work_left()
         for task in tasks:
-            reason = self.workplan.worth_running(task, left)
+            changes = any(t.get("kind") in ("fix", "build", "experiment", "analysis") for t in kept)
+            reason = self.workplan.worth_running(task, left, changes)
             idle.append((task, reason)) if reason else kept.append(task)
         if idle:
             self.lead_note = ("These planned steps were not run: " + "; ".join(f"'{task['title']}' ({reason})" for task, reason in idle)
@@ -793,7 +798,8 @@ class BuildPhase:
         # Once every hypothesis has its result, the code is reviewed before anything optional is planned: in a live
         # run an extra experiment used up the time in which the review's five major findings could have been fixed.
         # Then the skeptic asks whether the verdicts answer their hypotheses, and the scientist why they came out so.
-        if not self.work_left() and (await self.review_gate() or await self.results_gate() or await self.follow_up()):
+        # Last, figures and tables that no longer show the data are made again.
+        if not self.work_left() and (await self.review_gate() or await self.results_gate() or await self.follow_up() or self.redraw()):
             return True
         plan = await self.plan()
         left = self.work_left()
@@ -1046,7 +1052,7 @@ class BuildPhase:
         e, mark = self.engine, self.results_mark()
         try:
             review = await skeptic.review_results(e, self.tools.project, self.hypotheses, list(self.tools.latest_results().values()),
-                                                  (self.code_review or {}).get("issues", []), self.results_review)
+                                                  (self.code_review or {}).get("issues", []), self.results_review, [f["fact"] for f in self.tools.noticed()])
         except Exception as error:
             e.journal.event("skeptic", "error", f"The results were not reviewed: {type(error).__name__}: {error}")
             return None
@@ -1084,6 +1090,25 @@ class BuildPhase:
         e.journal.event("supervisor", "intervention", f"The skeptic found {len(findings)} serious problems with the verdicts; the build continues to settle them")
         return True
 
+    def redraw(self):
+        """Once the results stand, one step makes the figures and tables again whose data has changed since. The lead planned this three
+        times in a live run; each time the step was dropped because the old files were there, and the paper's main table stayed wrong."""
+        e, old = self.engine, self.tools.outdated()
+        if not old or self.redraws >= MAX_REDRAWS or e.remaining() < REDRAW or e.stop.is_set():
+            return False
+        self.redraws += 1
+        # Drawn again from a file of older code, a table is new and still wrong.
+        differ = evidence.advice([f for f in self.tools.noticed() if f["kind"] == "drifted"])
+        self.workplan.revise([{"title": "Make the outdated figures and tables again", "kind": "figures", "hypothesis": "", "stated": True,
+                               "done_when": [{item["kind"]: item["source"]} for item in old],
+                               "instructions": "The data of these figures and tables has changed since they were made:\n" + "\n".join("- " + line for line in evidence.outdated_lines(old))
+                               + "\nRun the scripts that make them again, from the current files under results/. Where a script reads a file that a later one replaced, point it to the current "
+                               "file first. Look at the numbers: they must agree with the recorded results. Register a figure or table again with add_figure or add_table when its caption "
+                               "no longer fits. Start no new experiment." + (f"\nConditions whose outcomes differ between the files; draw each from the file that its recorded result rests on:\n{differ}" if differ else "")}],
+                             front=True)
+        e.journal.event("supervisor", "intervention", f"{len(old)} figures and tables are older than their data; making them again: " + ", ".join(item["source"] for item in old[:12]))
+        return True
+
     async def final_benchmarks(self):
         e = self.engine
         if e.stop.is_set() or e.remaining() <= 5:
@@ -1104,13 +1129,13 @@ class BuildPhase:
         e = self.engine
         issues = integrity.serious(self.code_review) if self.code_review else []
         broken = [r for r in (self.reproduction or {}).get("benchmarks", []) if r["verdict"] in ("failed", "not reproduced")]
-        doubts = self.open_findings()
+        doubts, old = self.open_findings(), self.tools.outdated()
         # What the checks after it need: the benchmarks on the finished code, then in a clean copy.
         reserve = max(45, self.final_reserve() * .8)
-        if not (issues or broken or doubts) or e.stop.is_set() or e.budget_exhausted or e.remaining() < reserve + LAST_REPAIR:
+        if not (issues or broken or doubts or old) or e.stop.is_set() or e.budget_exhausted or e.remaining() < reserve + LAST_REPAIR:
             return False
         before = await asyncio.to_thread(integrity.code_fingerprint, self.tools.project)
-        problems = [skeptic.finding_line(f) for f in doubts[:4]] + [integrity.issue_line(i) for i in issues[:6]] + [f"benchmark {r['name']} {r['verdict']} in a clean copy of the committed code" for r in broken[:4]]
+        problems = [skeptic.finding_line(f) for f in doubts[:4]] + [integrity.issue_line(i) for i in issues[:6]] + [f"benchmark {r['name']} {r['verdict']} in a clean copy of the committed code" for r in broken[:4]] + evidence.outdated_lines(old)[:8]
         e.journal.event("supervisor", "intervention", f"{len(problems)} serious problems are left and {e.remaining():.0f}s: one more engineer repairs what it can", problems=problems)
         e.phase_deadline = build_end - reserve
         try:
@@ -1118,7 +1143,8 @@ class BuildPhase:
                                  "instructions": "The final checks of the finished experiments found these problems:\n" + "\n".join("- " + p for p in problems)
                                  + f"\nAbout {e.remaining():.0f} seconds are left. Fix the one that most changes a result first, with the smallest edit that is right, run the affected "
                                  "experiment again, and record its result again with record_result. A verdict that the measurements do not support, and that cannot be settled "
-                                 "now, is recorded again as inconclusive, with what is open. Change nothing else, and leave the code working."})
+                                 "now, is recorded again as inconclusive, with what is open. When data changed, run the scripts that make its figures and tables again too: the paper leaves out "
+                                 "tables older than their data. Change nothing else, and leave the code working."})
         finally:
             e.phase_deadline = build_end
             await self.tools.processes.stop_all()
@@ -1224,7 +1250,8 @@ class BuildPhase:
         review = self.results_review and {**self.results_review, "findings": [{**f, "recorded_again": f in skeptic.serious(self.results_review) and f not in open_findings}
                                                                               for f in self.results_review["findings"]]}
         return {"preregistration": registry.summary(), "checks": checks, "reproduction": self.reproduction, "code_review": self.code_review, "results_review": review,
-                "flat_outcomes": integrity.flat_outcomes(self.tools.project), "inert": [skeptic.inert_line(i) for i in skeptic.inert(self.tools.project)]}
+                "flat_outcomes": integrity.flat_outcomes(self.tools.project), "inert": [skeptic.inert_line(i) for i in skeptic.inert(self.tools.project)],
+                "data_faults": [f["fact"] for f in self.tools.noticed()]}
 
     def report(self, final):
         files, more = self.tools.tree(200)

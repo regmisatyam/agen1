@@ -112,6 +112,10 @@ def health(run_dir):
     doubts = ((read(run_dir, "build.json") or {}).get("integrity") or {}).get("results_review")
     open_doubts = [f for f in skeptic.serious(doubts) if not f.get("recorded_again")]
     add("no open objection to a verdict", not open_doubts if doubts else None, "; ".join(f"{f['hypothesis']}: {f['problem'][:110]}" for f in open_doubts[:2]))
+    built = read(run_dir, "build.json") or {}
+    faults, old = (built.get("integrity") or {}).get("data_faults"), [a["source"] for a in built.get("artifacts") or [] if a.get("outdated")]
+    add("no fault left in the data", not faults if faults is not None else None, "; ".join(f[:110] for f in (faults or [])[:2]))
+    add("figures and tables show the current data", not old if built.get("artifacts") else None, ", ".join(old[:4]))
     odd = [text for r in latest.values() for text in integrity.impossible(r.get("metrics") or {})]
     add("no impossible values", not odd if latest else None, "; ".join(odd)[:200])
     ends = [item for r in latest.values() if not integrity.BOUND.search(r.get("summary") or "") for item in integrity.edge_answers(run_dir / "project", r.get("metrics") or {})]
