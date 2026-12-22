@@ -63,7 +63,8 @@ def outcome(tool, result):
         return one_line(result.get("message") or "timed out"), False
     lines = [line for line in re.split(r"[\r\n]+", str(result.get("output") or result.get("log_tail") or "")) if line.strip()]
     if "exit_code" in result:
-        code, last = result["exit_code"], one_line(lines[-1], 200) if lines else ""
+        # The last line says the most, unless all it does is close a bracket.
+        code, last = result["exit_code"], one_line(next((line for line in reversed(lines) if re.search(r"\w", line)), lines[-1]), 200) if lines else ""
         worked = bool(result.get("running") or code in (0, None) or tool == "stop_process")
         state = "still running" if result.get("running") else "stopped" if tool == "stop_process" else "" if worked else f"exit {code}"
         return ": ".join(filter(None, (state, last))) or "no output", worked

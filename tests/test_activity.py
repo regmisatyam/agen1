@@ -201,6 +201,7 @@ class ReadingTests(Log):
                 ('write_file', {'written': 'a.py', 'lines': 3, 'syntax': 'ok', 'changed': True}, '3 lines', True),
                 ('write_file', {'written': 'a.py', 'lines': 3, 'syntax': 'line 2: bad', 'changed': True}, '3 lines; syntax: line 2: bad', False),
                 ('stop_process', {'exit_code': -15, 'stopped': True}, 'stopped', True), ('shell', {'exit_code': 0, 'output': ''}, 'no output', True),
+                ('shell', {'exit_code': 0, 'output': '{\n  "p": 0.06\n}\n'}, '"p": 0.06', True), ('shell', {'exit_code': 1, 'output': '---\n'}, 'exit 1: ---', False),
                 ('read_file', {'text': 'abc'}, '3 characters read', True), ('finish', {}, '', True), ('shell', None, '', True)):
             self.assertEqual(outcome(tool, result), (words, worked), tool)
 
