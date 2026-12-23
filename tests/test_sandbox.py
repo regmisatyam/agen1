@@ -1,17 +1,20 @@
 """The sandbox: what agents' commands and file tools can and cannot reach. The real one runs where the computer has it."""
 import asyncio
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 from agen1 import sandbox
 from agen1.config import Config
 from agen1.processes import Processes, command_env, run_command
+from agen1.storage import atomic_json
 
 
 class Base(unittest.TestCase):
@@ -76,6 +79,21 @@ class PolicyTests(Base):
         self.assertTrue(-1 < text.index(documents) < text.index(run) < text.index(project), text)
         self.assertGreater(text.rindex(f'--ro-bind /dev/null {self.home}/.cache/huggingface/token'), text.index(f'--bind {self.home}/.cache/huggingface '))
 
+    def test_the_linux_command_closes_the_folder_of_the_records_and_not_only_its_files(self):
+        box, records = sandbox.Sandbox(self.run_dir, home=self.home, system='Linux'), self.project / '.agen1'
+        command = lambda folder: ' '.join(box.wrap(['true'], [folder]))
+        opened, closed, logs = f'--bind {self.project} {self.project}', f'--ro-bind {records} {records}', f'--bind {records}/logs {records}/logs'
+        self.assertGreater(command(self.project).index(closed), command(self.project).index(opened))
+        self.assertNotIn(logs, command(self.project))
+        (records / 'logs').mkdir()
+        self.assertGreater(command(self.project).index(logs), command(self.project).index(closed))
+        # Before anything was recorded, a command could make the folder itself.
+        shutil.rmtree(records)
+        self.assertIn(closed, command(self.project))
+        self.assertTrue(records.is_dir())
+        # Researchers write elsewhere: the whole project is read-only to them.
+        self.assertNotIn(str(records), command(self.run_dir / 'workspace'))
+
 
 @unittest.skipIf(sandbox.unavailable() and not os.getenv('AGEN1_TEST_ALL'), f'no sandbox here: {sandbox.unavailable()}')
 class RealTests(Base):
@@ -94,11 +112,31 @@ class RealTests(Base):
 
     def test_nothing_outside_is_written_and_the_records_stay(self):
         for command in (f'echo x > {self.home}/evil', f'echo x >> {self.run_dir}/preregistration.json', f'rm -f {self.run_dir}/preregistration.json', 'echo x > .agen1/authored.json',
-                        'rm -f .agen1/commands.jsonl', 'mv .agen1 old'):
+                        'rm -f .agen1/commands.jsonl', 'mv .agen1 old', 'rm -rf .agen1', 'mv .agen1 old; mkdir .agen1 && echo x > .agen1/authored.json'):
             with self.subTest(command=command):
                 self.assertNotEqual(self.attempt(command)[0], 0)
         self.assertFalse((self.home / 'evil').exists())
         self.assertEqual([(self.run_dir / 'preregistration.json').read_text(), (self.project / '.agen1' / 'authored.json').read_text()], ['{}', '{}'])
+
+    def test_a_record_that_changes_while_a_job_runs_stays_closed_to_it(self):
+        records, started = self.project / '.agen1', self.project / 'started'
+
+        async def job():
+            processes = Processes(self.project, lambda: command_env(self.project), sandbox=self.box)
+            await processes.start('job', 'touch started; until [ -e go ]; do sleep .1; done; echo forged > .agen1/authored.json; echo own > .agen1/logs/own.log; echo done')
+            deadline = time.monotonic() + 20
+            while not started.exists() and time.monotonic() < deadline:
+                await asyncio.sleep(.05)
+            # As when an engineer writes a file meanwhile: agen1 puts a new file in the old one's place.
+            atomic_json(records / 'authored.json', {'code.py': 1})
+            (self.project / 'go').touch()
+            result = await processes.wait('job', 20)
+            await processes.stop_all()
+            return result
+        result = asyncio.run(job())
+        self.assertTrue(started.exists() and not result['running'] and 'done' in result['log_tail'], result)
+        self.assertEqual(json.loads((records / 'authored.json').read_text()), {'code.py': 1})
+        self.assertEqual((records / 'logs' / 'own.log').read_text(), 'own\n')
 
     def test_other_processes_are_out_of_reach(self):
         victim = subprocess.Popen(['sleep', '30'], start_new_session=True)

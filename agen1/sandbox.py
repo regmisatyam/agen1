@@ -188,9 +188,14 @@ class Sandbox:
                 argv += ["--bind" if path in writable else "--ro-bind", str(path), str(path)]
         for path in self.closed:
             argv += hide(path)
-        for path in self.records:
-            if path.is_file() and within(path, writable):
-                argv += ["--ro-bind", str(path), str(path)]
+        records = self.records[0]
+        if within(records, writable):
+            # Closing the files in it is not enough: a command could rename the folder and make another. A mount of
+            # its own cannot be renamed, and a read-only one also covers files agen1 replaces while a job runs.
+            records.mkdir(parents=True, exist_ok=True)
+            argv += ["--ro-bind", str(records), str(records)]
+            if (logs := records / "logs").is_dir():
+                argv += ["--bind", str(logs), str(logs)]
         return argv
 
 
