@@ -93,8 +93,8 @@ class Sandbox:
         # The Python agen1 runs in is the one a command finds when the project has no environment.
         self.readable = [self.run_dir, self.temp, *self.caches, *{real(p) for p in (sys.prefix, sys.base_prefix)}, *(real(p) for p in readable)]
         # These stay closed even inside a readable folder: agen1's keys, and the records its checks rely on.
-        here = Path.cwd()
-        self.closed = [real(p) for p in (os.getenv("AGEN1_ENV_FILE") or here / ".env", self.home / ".agen1" / ".env", Path(os.getenv("AGEN1_HOME") or self.home / ".agen1") / ".env")]
+        here, own = Path.cwd(), Path(os.getenv("AGEN1_HOME") or self.home / ".agen1")
+        self.closed = [real(p) for p in (os.getenv("AGEN1_ENV_FILE") or here / ".env", self.home / ".agen1" / ".env", own / ".env", own / "ui-key")]
         self.closed += [self.home / name for name in PRIVATE if name.startswith(".cache/")]
         self.records = [self.run_dir / "project" / ".agen1" / name for name in ("", "authored.json", "commands.jsonl")]
         if self.system == "Linux":
@@ -188,9 +188,14 @@ class Sandbox:
                 argv += ["--bind" if path in writable else "--ro-bind", str(path), str(path)]
         for path in self.closed:
             argv += hide(path)
-        for path in self.records:
-            if path.is_file() and within(path, writable):
-                argv += ["--ro-bind", str(path), str(path)]
+        records = self.records[0]
+        if within(records, writable):
+            # Closing the files in it is not enough: a command could rename the folder and make another. A mount of
+            # its own cannot be renamed, and a read-only one also covers files agen1 replaces while a job runs.
+            records.mkdir(parents=True, exist_ok=True)
+            argv += ["--ro-bind", str(records), str(records)]
+            if (logs := records / "logs").is_dir():
+                argv += ["--bind", str(logs), str(logs)]
         return argv
 
 

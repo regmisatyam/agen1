@@ -13,9 +13,10 @@ import subprocess
 import sys
 import time
 
-from . import integrity, standing
+from . import integrity, skeptic, standing
 from .benchmarks import WORKING, history, load_manifest, number, stand_in
 from .storage import atomic_json
+from .ways import called
 
 # answer: each entry is (what the paper must say, a pattern that finds it in the abstract, results, or conclusion).
 # never: what would be wrong. value: a recorded metric whose name matches must lie in the range.
@@ -92,7 +93,8 @@ def health(run_dir):
         return checks
     latest = {r.get("hypothesis"): r for r in results if isinstance(r, dict)}
     tested = [h["id"] for h in hypotheses if h.get("id") in latest]
-    add("every hypothesis has a result", len(tested) == len(hypotheses), share(len(tested), len(hypotheses)))
+    one = called(hypotheses, 1)
+    add(f"every {one} has a result", len(tested) == len(hypotheses), share(len(tested), len(hypotheses)))
     last = {r["name"]: r for r in history(run_dir) if r.get("name")}
     working = [r for r in last.values() if r.get("status") in WORKING]
     add("benchmarks measure", bool(last) and len(working) == len(last), share(len(working), len(last)))
@@ -103,9 +105,19 @@ def health(run_dir):
     made_up = sorted({r["name"] for r in last.values() if r.get("cause") == "stand_in"} | {b["name"] for b in manifest if stand_in(b["command"], run_dir / "project")})
     add("no made-up numbers", not made_up if last or manifest else None, ", ".join(made_up))
     linked = {str(r.get("hypothesis") or "").upper() for r in working}
-    add("every hypothesis has a benchmark", all(h["id"].upper() in linked for h in hypotheses), ", ".join(h["id"] for h in hypotheses if h["id"].upper() not in linked))
+    add(f"every {one} has a benchmark", all(h["id"].upper() in linked for h in hypotheses), ", ".join(h["id"] for h in hypotheses if h["id"].upper() not in linked))
     wrong = [r["hypothesis"] for r in latest.values() if r.get("verdict") == "supported" and (r.get("check") or {}).get("met") is False]
     add("no verdict against its own criterion", not wrong if latest else None, ", ".join(wrong))
+    ran = {hid: r["conditions"] for hid, r in latest.items() if r.get("conditions")}
+    skipped = [f"{hid}: {', '.join(names)}" for hid, rows in ran.items() if (names := skeptic.not_run(rows))]
+    add("every registered condition was run", not skipped if ran else None, "; ".join(skipped)[:200])
+    doubts = ((read(run_dir, "build.json") or {}).get("integrity") or {}).get("results_review")
+    open_doubts = [f for f in skeptic.serious(doubts) if not f.get("recorded_again")]
+    add("no open objection to a verdict", not open_doubts if doubts else None, "; ".join(f"{f['hypothesis']}: {f['problem'][:110]}" for f in open_doubts[:2]))
+    built = read(run_dir, "build.json") or {}
+    faults, old = (built.get("integrity") or {}).get("data_faults"), [a["source"] for a in built.get("artifacts") or [] if a.get("outdated")]
+    add("no fault left in the data", not faults if faults is not None else None, "; ".join(f[:110] for f in (faults or [])[:2]))
+    add("figures and tables show the current data", not old if built.get("artifacts") else None, ", ".join(old[:4]))
     odd = [text for r in latest.values() for text in integrity.impossible(r.get("metrics") or {})]
     add("no impossible values", not odd if latest else None, "; ".join(odd)[:200])
     ends = [item for r in latest.values() if not integrity.BOUND.search(r.get("summary") or "") for item in integrity.edge_answers(run_dir / "project", r.get("metrics") or {})]
@@ -225,7 +237,7 @@ def command(args):
             run_dir.mkdir()
             with open(folder / f"{q['id']}.log", "w", encoding="utf-8") as log:
                 code = subprocess.run([sys.executable, "-m", "agen1", "run", q["question"], "--seconds", str(round(q["minutes"] * 60 * args.scale)), "--run-dir", str(run_dir),
-                                       "--memory", "off", "--research-time", "auto", *args.options], stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
+                                       "--memory", "off", "--autopilot", "off", "--research-time", "auto", *args.options], stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
             result = {**score(run_dir, q), "question": q["question"], "exit_code": code}
             results.append(result)
             failed = [c for c in result["checks"] if c["passed"] is False]

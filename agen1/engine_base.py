@@ -226,7 +226,8 @@ def fit_to_build(study):
     planned a survey with the simulator out of scope while the build phase registered experiments,
     and its engineers spent 48 hours auditing documents. Returns (study, what was changed)."""
     changed = []
-    if str(study.get("study_type", "")).strip().lower() in NO_CODE_TYPES:
+    # A derivation is theory, and code checks it.
+    if str(study.get("study_type", "")).strip().lower() in NO_CODE_TYPES and (study.get("strategy") or {}).get("way") != "derive":
         changed.append(f"study type {study['study_type']!r} became 'empirical'")
         study = {**study, "study_type": "empirical"}
     # A planner that chose to write code and puts "C++ implementations" out of scope knows what it is doing.

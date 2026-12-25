@@ -1,10 +1,12 @@
 import datetime as dt
 from collections import deque
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import time
 
 from .standing import kind, weak_kinds
 
@@ -14,6 +16,59 @@ def atomic_json(path, data):
     temp = path.with_suffix(path.suffix + ".tmp")
     temp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     temp.replace(path)
+
+
+LOCK = ".run.lock"
+# A file with this name in a run's folder asks the run to stop: it works from the browser and from any terminal.
+STOP = "stop"
+
+
+@contextmanager
+def run_lock(directory):
+    """Hold a run directory for one process. The system lets go of it when the process ends, however it ends."""
+    import fcntl
+    with (Path(directory) / LOCK).open("a") as lock:
+        for attempt in range(5):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                # running() below holds the lock for an instant while it looks.
+                if attempt == 4:
+                    raise ValueError("Another research process is using this run directory; stop it first") from None
+                time.sleep(.05)
+        # When this file was written is when this process began (see ui.py).
+        lock.truncate(0)
+        lock.write(f"{os.getpid()}\n")
+        lock.flush()
+        yield
+
+
+def running(directory):
+    """Whether a process is working in this run directory now."""
+    import fcntl
+    try:
+        with (Path(directory) / LOCK).open("r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def request_stop(directory):
+    """Ask the run in this directory to stop and write its paper; asked again, to stop at once."""
+    (Path(directory) / STOP).write_text("stop\n", encoding="utf-8")
+
+
+def take_stop(directory):
+    """Whether the run was asked to stop since the last look."""
+    try:
+        (Path(directory) / STOP).unlink()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def brief_source(source, excerpt=1200):

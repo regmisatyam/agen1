@@ -11,24 +11,27 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import time
 
+from . import ideas
 from .browser import INSTALL_HINT, MODES as BROWSER_MODES, electron_path
 from .sandbox import MODES as SANDBOX_MODES, unavailable as sandbox_unavailable
 from .cli import doctor, execute, run_config, run_parser
-from .config import parse_share
+from .config import parse_advisors, parse_share
 from .dashboard import read_json, render
 from .refine import add_feedback, clear_feedback, load_feedback, outcomes
 from .material_worker import TEXT_FORMATS
 from .materials import extract_material
 from .network import HTTP
+from .ways import WAYS
 
 
 # Run options that describe one run, so they are never saved.
-PER_RUN = frozenset(("topic", "proposal", "material", "hypotheses", "run_dir", "seconds", "refine"))
-# Settings that last for this session only: the next session should not start in demo mode.
-UNSAVED = frozenset(("demo",))
+PER_RUN = frozenset(("topic", "proposal", "material", "hypotheses", "run_dir", "seconds", "refine", "look_ahead"))
+# Settings that last for this session only: the next session should not start in demo mode, or put every question to the way that suited one.
+UNSAVED = frozenset(("demo", "way"))
 MATERIAL_FORMATS = TEXT_FORMATS | {".html", ".htm", ".pdf", ".docx"}
 MAX_FILES = 50
 MENTION = re.compile(r"""(?<!\S)@(?:"([^"]+)"|'([^']+)'|(\S+))""")
@@ -40,6 +43,9 @@ HELP = [
     ("/time [2h|90m|1.5h|2d]", "session length, including building and writing"),
     ("/research [auto|40%|45m]", "time for literature research; the rest builds and benchmarks code (auto: the study plan decides)"),
     ("/build [auto|on|off]", "write and run code: auto lets agen1 decide from the question (off: literature paper only)"),
+    ("/way [auto|measure|test|...]", "how it finds the answer: auto lets agen1 choose what suits the question, and change its mind; /way alone lists the ways"),
+    ("/think [on|off]", "stop between the phases to question itself: what is really asked, how sure it is, what would change its mind"),
+    ("/advisors [auto|none|models]", "other models it asks for their view, each alone: auto takes some of your server's; or name them, with commas"),
     ("/reasoning [on|off]", "let the model think before it answers (slower, more tokens)"),
     ("/model [id]", "list the server's models, or pick one"),
     ("/url [base-url]", "the OpenAI-compatible model server, e.g. http://host/v1"),
@@ -47,6 +53,7 @@ HELP = [
     ("/proposal <path...>", "attach research proposals that set the scope"),
     ("/files [clear]", "list or clear attached files"),
     ("/hypothesis [text|clear]", "add your own hypothesis to test, list them, or clear them"),
+    ("/autopilot [on|suggest|off]", "on: once the paper is written, go on with the best idea while time is left; suggest: only list ideas; off: neither"),
     ("/workers [n]", "parallel literature researchers"),
     ("/access [full|restricted]", "full: researchers also get a shell and files anywhere (engineers always have a shell)"),
     ("/sandbox [auto|on|off]", "limit agents' commands to the run's folders, away from your keys, personal files, and other programs"),
@@ -57,9 +64,13 @@ HELP = [
     ("/reset", "forget saved settings"),
     ("Runs", None),
     ("<your question>", "start a run on it; Ctrl+C stops and writes the paper, twice stops at once"),
+    ("/ui", "open the lab in your browser: every task, engineer, and step, live"),
     ("/runs", "list runs in ./runs"),
     ("/resume [n|dir]", "continue a run where it stopped (default: the latest)"),
-    ("/refine [n] [focus]", "a new iteration of the latest run (or run n) that researches and builds where its paper fell short"),
+    ("/refine [n] [focus]", "a new iteration of the latest run (or run n) that researches and builds where its paper fell short; /refine I3 takes up idea I3"),
+    ("/ideas [text]", "what the latest run could do next, and other ways it found around failures; with text, add an idea of your own"),
+    ("/ideas dismiss I3", "drop an idea; nothing like it is suggested again"),
+    ("/next [n]", "look for new ideas in the latest run (or run n), and with autopilot on, go on with the best one"),
     ("/feedback [text]", "correct the latest run's agents (a wrong claim, an invented number); they see it at their next step"),
     ("/feedback always <text>", "a correction for every run; /feedback alone lists them, /feedback clear [always] forgets them"),
     ("/status [n|dir]", "a run's dashboard: phase, hypotheses, benchmarks, recent activity"),
@@ -72,8 +83,8 @@ HELP = [
     ("/quit", "leave (also Ctrl+D)"),
 ]
 ALIASES = {"exit": "quit", "q": "quit", "h": "help", "?": "help", "settings": "config", "file": "files",
-           "hypotheses": "hypothesis", "material": "add", "attach": "add", "duration": "time", "hours": "time"}
-FLAG_COMMANDS = ("reasoning", "verbose", "demo")
+           "hypotheses": "hypothesis", "material": "add", "attach": "add", "duration": "time", "hours": "time", "ways": "way", "advisers": "advisors", "advisor": "advisors", "adviser": "advisors"}
+FLAG_COMMANDS = ("reasoning", "verbose", "demo", "think")
 
 
 def settings_path():
@@ -152,6 +163,7 @@ class Session:
         self.models = None
         self.server_error = ""
         self.last_run = None
+        self.page = None
 
     # Output
 
@@ -258,7 +270,7 @@ class Session:
                     f"{duration(total)}: research, then build and benchmark if the question needs it, then write")
         else:
             plan = f"{duration(total)}: literature research and paper only"
-        return f"{plan} · reasoning {'off' if o['no_reasoning'] else 'on'} · {o['access']} access"
+        return f"{plan}{'' if o['way'] == 'auto' else ' · way: ' + WAYS[o['way']].title.lower()} · reasoning {'off' if o['no_reasoning'] else 'on'} · {o['access']} access"
 
     def attached_line(self):
         parts = []
@@ -460,6 +472,30 @@ class Session:
     def cmd_reasoning(self, arg):
         self.flag(arg, "no_reasoning", "Reasoning", invert=True)
 
+    def cmd_think(self, arg):
+        self.flag(arg, "think", "Think")
+
+    def cmd_way(self, arg):
+        if not arg:
+            self.show("Way", "agen1 chooses what suits the question" if self.options["way"] == "auto" else WAYS[self.options["way"]].title.lower())
+            for way in WAYS.values():
+                self.say(f"  {way.id:<10} {self.paint(way.brief, '2')}")
+            return self.say("/way <name> uses one for the studies of this session; /way auto leaves it to agen1.")
+        self.set("way", self.convert(self.option("way"), arg.lower()))
+        way = WAYS.get(self.options["way"])
+        if way and way.code and not self.options["build"]:
+            self.warn("This way runs code, and building is off; /build auto turns it back on")
+        self.ok(f"Way: {way.title.lower()}, for the studies of this session" if way else "Way: agen1 chooses what suits the question")
+
+    def cmd_advisors(self, arg):
+        if arg:
+            named = ",".join(arg.replace(",", " ").split())
+            parse_advisors(named)
+            self.set("advisors", named)
+        value = self.options["advisors"]
+        words = {"auto": "up to three other models of your server; with fewer than two, its own model once more too, as a doubter", "none": "nobody else is asked"}.get(value.lower(), value.replace(",", ", "))
+        self.ok(f"Advisors: {words}") if arg else self.show("Advisors", words)
+
     def cmd_verbose(self, arg):
         self.flag(arg, "verbose", "Verbose")
 
@@ -525,6 +561,13 @@ class Session:
             return self.show("Memory", self.options["memory"])
         self.set("memory", self.convert(self.option("memory"), arg.lower()))
         self.ok(f"Memory: {self.options['memory']}")
+
+    def cmd_autopilot(self, arg):
+        if not arg:
+            return self.show("Autopilot", self.options["autopilot"] or os.getenv("AGEN1_AUTOPILOT") or "on")
+        self.set("autopilot", self.convert(self.option("autopilot"), arg.lower()))
+        self.ok("Autopilot " + {"on": "on: once its paper is written, a run goes on with the best idea until its time is up", "suggest": "suggests: a run lists ideas, and which comes next is your choice",
+                                "off": "off: a run ends with its paper"}[self.options["autopilot"]])
 
     def cmd_set(self, arg):
         if not arg:
@@ -637,6 +680,45 @@ class Session:
             self.say(f"Focus: {focus}")
         self.start(topic, run, refine=focus)
 
+    def cmd_ideas(self, arg):
+        run = self.pick("")
+        word, _, rest = arg.partition(" ")
+        if word.lower() in ("dismiss", "drop"):
+            idea = ideas.dismiss(run, rest)
+            return self.ok(f"Dropped {idea['id']}: {idea['title']}")
+        if arg:
+            idea = ideas.add_own(run, arg)
+            return self.ok(f"{idea['id']} is on the list of {run.name}: a run that is working takes it up after its paper, and /refine {idea['id']} takes it up now")
+        found = ideas.load(run)
+        self.say(f"{run.name}: " + (f"{len(found)} idea{'s' * (len(found) > 1)}" if found else "no ideas yet; /next looks for some"))
+        for idea in found:
+            self.say(f"  {idea['id']:<4} {idea['status']:<9} {idea['title']}")
+            if idea["status"] in ideas.OPEN and (idea.get("why") or idea.get("how")):
+                self.say(self.paint(f"{'':17}{(idea.get('why') or idea['how'])[:300]}", "2"))
+        if found:
+            self.say("/refine <I3> takes one up; /ideas dismiss <I3> drops one.")
+
+    def cmd_next(self, arg):
+        run = self.pick(arg)
+        if not outcomes(run)["has_paper"]:
+            raise ValueError(f"{run.name} has no paper yet; /resume continues it")
+        topic = (read_json(run / "state.json", {}) or {}).get("topic", "")
+        self.say(f"Looking for what is worth doing next in {tilde(run.resolve())}: {topic}")
+        self.start(topic, run, look_ahead=True)
+
+    def cmd_ui(self, arg):
+        """The page is served by its own process, so that a run in this terminal is not slowed down; it ends with the session."""
+        if self.page and self.page.poll() is None:
+            self.page.terminate()
+            self.page.wait()
+        # Its own process group: Ctrl+C here stops the run, not the page.
+        self.page = subprocess.Popen([sys.executable, "-m", "agen1", "ui"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        import atexit
+        atexit.register(self.page.terminate)
+        # The first line has the address, also when another terminal serves this folder's page already.
+        line = self.page.stdout.readline().strip()
+        self.ok(line) if "http://" in line else self.error(line or "The page did not start")
+
     def feedback_run(self):
         return self.pick("")
 
@@ -673,12 +755,12 @@ class Session:
         self.ok(f"Saved for {run.name}: its agents see it at their next step, even in a run going on in another terminal. "
                 "/refine starts a new iteration that acts on it")
 
-    def start(self, question, run_dir=None, refine=None):
+    def start(self, question, run_dir=None, refine=None, look_ahead=False):
         if not self.check_server():
             self.error(f"Cannot start: {self.server_line()}")
             self.say("Fix it with /url and /model (or /demo on for an offline run).")
             return
-        values = {**self.options, "topic": question, "run_dir": run_dir, "seconds": None, "refine": refine,
+        values = {**self.options, "topic": question, "run_dir": run_dir, "seconds": None, "refine": refine, "look_ahead": look_ahead,
                   "proposal": list(self.proposals), "material": list(self.materials), "hypotheses": list(self.hypotheses)}
         try:
             config = run_config(values)
@@ -687,7 +769,7 @@ class Session:
             return
         self.say(self.paint(f"Starting in {tilde(config.run_dir)}: {self.plan_line()}; {self.attached_line()}.", "2"))
         self.say(self.paint("Ctrl+C stops and writes the paper; press it again to stop at once. "
-                            f"From another terminal: agen1 watch {tilde(config.run_dir)}", "2"))
+                            "To follow every step in your browser: agen1 ui in another terminal, or /ui before you start", "2"))
         try:
             code = execute(config, compact=True)
         except KeyboardInterrupt:
@@ -700,7 +782,7 @@ class Session:
             self.last_run = config.run_dir
         # Attached files and hypotheses are now part of that run's evidence.
         self.materials, self.proposals, self.hypotheses = [], [], []
-        self.say(self.paint(f"Run ended (exit {code}). /status shows it, /refine improves it where it fell short, /feedback corrects it, "
+        self.say(self.paint(f"Run ended (exit {code}). /status shows it, /ideas what it could do next, /refine improves it where it fell short, /feedback corrects it, "
                             "/resume continues it, or type a new question.", "2"))
 
     def cmd_clear(self, arg):
@@ -750,7 +832,7 @@ def setup_readline(session):
     import atexit
     atexit.register(save)
     commands = sorted({usage.split()[0] for usage, text in HELP if usage.startswith("/")})
-    path_commands = ("/add", "/proposal", "/resume", "/status", "/refine")
+    path_commands = ("/add", "/proposal", "/resume", "/status", "/refine", "/next")
 
     def paths(prefix):
         expanded = os.path.expanduser(prefix)
@@ -779,6 +861,12 @@ def setup_readline(session):
             return [w for w in ("on", "off") if w.startswith(text)]
         if first == "/build":
             return [w for w in ("auto", "on", "off") if w.startswith(text)]
+        if first == "/way":
+            return [w for w in ("auto", *WAYS) if w.startswith(text)]
+        if first == "/advisors":
+            return [w for w in ("auto", "none", *(session.models or [])) if w.startswith(text)]
+        if first == "/autopilot":
+            return [w for w in ideas.MODES if w.startswith(text)]
         if first == "/sandbox":
             return [w for w in SANDBOX_MODES if w.startswith(text)]
         if first == "/browser":

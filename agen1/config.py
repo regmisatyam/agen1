@@ -5,6 +5,9 @@ from urllib.parse import urlsplit
 import math
 import re
 
+from .ideas import MODES
+from .ways import WAYS
+
 
 DURATION = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(%|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\s*$", re.I)
 
@@ -53,6 +56,29 @@ def parse_share(text, total_seconds):
             raise ValueError("--research-time percentage must be at most 100%")
         return total_seconds * value / 100
     return value * {"s": 1, "m": 60, "h": 3600}[unit[0]]
+
+
+# One adviser: a model, the server that serves it unless it is the study's own, and the environment variable with its key.
+ADVISOR = re.compile(r"^(?P<model>[^\s,]+?)(?:@(?P<url>https?://[^\s#@]+))?(?:#(?P<key>[A-Za-z_][A-Za-z0-9_]*))?$")
+# An address without its http, which would pass for part of a name: some names have an @ of their own.
+ADDRESS = re.compile(r"@(?:localhost|[\w.-]+\.(?:\d{1,3}|[a-z]{2,}))(?=[:/]|$)", re.I)
+MOST_ADVISORS = 5
+
+
+def parse_advisors(text):
+    """The other models to ask, as [{"model", "url", "key"}]: "auto" and "none" are returned as they are."""
+    text = str(text or "none").strip()
+    if text.lower() in ("auto", "none"):
+        return text.lower()
+    found = []
+    for item in filter(None, (part.strip() for part in text.split(","))):
+        match = ADVISOR.match(item)
+        if not match or match["key"] and not match["url"] or ADDRESS.search(match["model"]):
+            raise ValueError(f"advisors: {item!r} is not MODEL, MODEL@URL, or MODEL@URL#NAME_OF_THE_VARIABLE_WITH_ITS_KEY, such as qwen3:8b or gpt-5@https://api.openai.com/v1#OPENAI_API_KEY")
+        found.append({"model": match["model"], "url": (match["url"] or "").rstrip("/"), "key": match["key"] or ""})
+    if not found or len(found) > MOST_ADVISORS:
+        raise ValueError(f"advisors: name 1 to {MOST_ADVISORS} models, or say auto or none")
+    return found
 
 
 @dataclass
@@ -109,11 +135,21 @@ class Config:
     decide: bool = False
     # Build whatever agen1 would decide (--build).
     must_build: bool = False
+    # How the study goes about its question (ways.py): auto lets agen1 choose, and change its mind; or one of WAYS.
+    way: str = "auto"
+    # The lab thinks between its phases (mind.py): what is really asked, what it believes and how sure it is, and what it
+    # still has to find out. The CLI turns it on.
+    think: bool = False
+    # Other models it asks (counsel.py): auto finds some on the model server, none asks nobody, or a list (parse_advisors).
+    # The CLI makes it auto.
+    advisors: str = "none"
     # Share of the session for research; the rest, minus the writing reserve, is for building.
     # "auto" lets the study plan set it, and is 40% until then.
     research_time: str = "40%"
     hypotheses: list[str] = field(default_factory=list)
     max_hypotheses: int = 3
+    # Rounds of follow-ups, up to two aims each, that explain the first results while build time is left.
+    follow_ups: int = 3
     # Longest single builder shell command; background processes have no limit.
     command_timeout: float = 900
     # How often the engine re-runs benchmarks on a snapshot while the builder works.
@@ -136,6 +172,12 @@ class Config:
     refine: str | None = None
     # Only write the paper again, from the run's saved evidence and results.
     write_only: bool = False
+    # How far the run goes by itself (ideas.py). on: search for another way when something keeps failing, and when the
+    # paper is written, go on with the best idea while time is left. suggest: the same, but which idea comes next is
+    # yours to choose. off: neither. The CLI turns it on.
+    autopilot: str = "off"
+    # Begin with what is worth doing next: research and build nothing before that.
+    look_ahead: bool = False
 
     def research_seconds(self):
         return parse_share(self.research_time, self.hours * 3600)
@@ -174,6 +216,19 @@ class Config:
             raise ValueError("--full-access requires --allow-shell or the build phase")
         if self.must_build and not self.build:
             raise ValueError("Choose either --build or --research-only")
+        if self.way != "auto" and self.way not in WAYS:
+            raise ValueError(f"way must be auto, {', '.join(list(WAYS)[:-1])}, or {list(WAYS)[-1]}")
+        if self.way != "auto" and WAYS[self.way].code and not self.build:
+            raise ValueError(f"--way {self.way} runs code, so it does not go with --research-only")
+        if self.way == "read" and self.must_build:
+            raise ValueError("--way read runs no code, so it does not go with --build")
+        if self.hypotheses and self.way not in ("auto", "test"):
+            raise ValueError(f"--hypothesis gives hypotheses to test, so it does not go with --way {self.way}")
+        from .sandbox import SECRET
+        for adviser in parse_advisors(self.advisors) if self.advisors.strip().lower() not in ("auto", "none", "") else ():
+            # Only a variable that looks like a key is kept from the commands that engineers run.
+            if adviser["key"] and not SECRET.search(adviser["key"]):
+                raise ValueError(f"advisors: name the variable with the key so that it is kept from the engineers' commands, such as {adviser['key'].upper()}_API_KEY")
         self.research_seconds()
         for name in ("command_timeout", "bench_interval"):
             value = getattr(self, name)
@@ -181,6 +236,8 @@ class Config:
                 raise ValueError(f"{name} must be finite and positive")
         if not 1 <= self.max_hypotheses <= 10:
             raise ValueError("max_hypotheses must be between 1 and 10")
+        if not 0 <= self.follow_ups <= 20:
+            raise ValueError("follow_ups must be between 0 and 20")
         if len(self.hypotheses) > 10 or not all(h.strip() for h in self.hypotheses):
             raise ValueError("Give at most 10 non-empty --hypothesis statements")
         if self.memory not in ("auto", "local", "cloud", "off"):
@@ -189,5 +246,7 @@ class Config:
             raise ValueError("browser must be auto, show, or off")
         if self.sandbox not in ("auto", "on", "off"):
             raise ValueError("sandbox must be auto, on, or off")
+        if self.autopilot not in MODES:
+            raise ValueError("autopilot must be on, suggest, or off")
         if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,99}$", self.memory_user):
             raise ValueError("memory_user must be 1-100 letters, digits, '.', '_', '@' or '-'")

@@ -23,14 +23,17 @@ agen1 run "Can binary search speed up membership queries?" --demo --seconds 90 -
 
 You will see the whole pipeline in the terminal within a few seconds:
 
-1. researchers search and take notes (synthetic sources),
-2. the scientist saves a hypothesis to `hypotheses.json`,
-3. the engineer writes `project/system.py`, a benchmark script, and `benchmarks.json`, runs the benchmark, and records a measured result,
-4. a final benchmark run, a git checkpoint, and `paper.md`.
+1. the lab thinks the question through, asks two other (made-up) models, and chooses how to answer it,
+2. researchers search and take notes (synthetic sources),
+3. the scientist saves a hypothesis to `hypotheses.json`,
+4. the engineer writes `project/system.py`, a benchmark script, and `benchmarks.json`, runs the benchmark, and records a measured result,
+5. a final benchmark run, a git checkpoint, and `paper.md`,
+6. an idea for what to do next. With more time (`--hours 1` instead of `--seconds 90`) the lab takes it up at once, as a second iteration.
 
 Look at what it produced:
 
 ```bash
+agen1 ui runs/demo             # every task, engineer, and step in your browser; Ctrl+C closes it
 agen1 status runs/demo
 cat runs/demo/BENCHMARKS.md
 agen1 bench runs/demo          # run the benchmark yourself
@@ -72,7 +75,7 @@ agen1 browser install
 agen1 doctor
 ```
 
-It lists which keys are set, whether PDF support, memory, and agen1's browser are installed, how the web is searched, the models your server offers, and the model's **context window** (for example `Context window: 200,000 tokens (reported by the server)`). Fix `AGEN1_MODEL` if it is not in the list. Runs use the reported window automatically; set `AGEN1_CONTEXT_LIMIT` only if the server does not report one, or to use less of it.
+It lists which keys are set, whether PDF support, memory, and agen1's browser are installed, how the web is searched, the models your server offers, which of them agen1 asks for a second opinion, and the model's **context window** (for example `Context window: 200,000 tokens (reported by the server)`). Fix `AGEN1_MODEL` if it is not in the list. Runs use the reported window automatically; set `AGEN1_CONTEXT_LIMIT` only if the server does not report one, or to use less of it.
 
 ## 4. First live run
 
@@ -111,7 +114,15 @@ Next time, `agen1` starts with the same server, model, and times; just type the 
 
 ## 5. Watch it, and check the benchmarks while it writes
 
-Open a second terminal in the repository (activate the venv again):
+Open a second terminal in the same folder (activate the venv again if you use one):
+
+```bash
+agen1 ui                          # opens your browser
+```
+
+The page shows what every agent is doing now, each engineer's task, and every step with its command and output, as they happen. The Thinking tab shows what the lab believes, how sure it is, and what it asks itself. You can write to the agents, stop the run, or start another there.
+
+Prefer the terminal?
 
 ```bash
 agen1 watch runs/first
@@ -141,6 +152,29 @@ cat runs/first/results.json
 ```
 
 Before anything else, agen1 plans the study (`plan.json`: goal, key questions, success criteria, and under `strategy` what it decided about code, figures, time, and the paper's sections, with reasons). The build follows `workplan.json`, whose steps the engine checks itself. After writing, agen1 fact-checks every cited claim against its source (`verification.json`). In the build, success criteria are frozen before the results (`preregistration.json`), recorded numbers must come from program output, a code reviewer checks the experiments (`code_review.json`), and the benchmarks are re-run in a clean copy of the code with another seed (`reproduction.json`); the paper's appendix reports all of it. The paper follows an IEEE layout, with sections chosen for the study between the Introduction and the Conclusion, and a reproducibility appendix. Its figures are the engineers' plots plus charts agen1 draws from the benchmark history; its tables include the measured benchmark results and the hypothesis verdicts. Citations are numbered [1], [2], … with an IEEE-style reference list; each reference keeps its source ID in an HTML comment, so you can find it in `sources.json`. The paper reports only the measurements in `benchmarks/history.jsonl` and `results.json`. It is an AI-generated draft: check the citations, the code in `project/`, and whether the benchmarks really test the hypotheses.
+
+### It chooses how to work, and questions itself
+
+agen1 does not turn every question into a hypothesis. It measures, tests, explores, builds, derives, repeats a published result, or only reads, whichever suits the question, and may change its way when the findings call for that. On the way it asks itself what it believes and what would show it wrong, and it asks the other models on your server for their view. You can decide each of these:
+
+```bash
+agen1 run "Your question" --hours 2 --way measure       # numbers, without a hypothesis; also: test, explore, build, derive, replicate, read
+agen1 run "Your question" --hours 2 --advisors none     # ask no other model, which is faster if your server has to load each one
+agen1 run "Your question" --hours 2 --no-think          # do not stop to think between the phases
+```
+
+In a session, `/way`, `/advisors`, and `/think` do the same. The README has [the ways, and what other models are told](../README.md#how-it-thinks).
+
+### It goes on by itself: autopilot
+
+When the paper is written and 15 minutes or more are left, the lab does not stop: it looks at the results for what is worth doing next and goes on with the best idea, as another iteration, until the time is up. A run therefore uses the time you give it. The ideas are on the page's Ideas tab and in the terminal:
+
+```bash
+agen1 ideas runs/first                                  # what it could do next, and why
+agen1 run --run-dir runs/first --refine I1 --hours 1    # take up idea I1 of a finished run
+agen1 run "Your question" --hours 4 --autopilot suggest # list ideas, but leave the choice to you
+agen1 run "Your question" --hours 4 --autopilot off     # end with the first paper
+```
 
 ### Improve it: /refine and /feedback
 
@@ -172,7 +206,7 @@ agen1 run --run-dir runs/my-study --hours 2 --research-time 0%    # straight bac
 agen1 run "Your question" --hours 1 --research-only --run-dir runs/review
 ```
 
-Stop any run with `Ctrl+C`: agents stop, background processes are killed, and the paper is still written.
+Stop any run with `Ctrl+C`, with Stop on the page, or with `agen1 stop RUN_DIR`: agents stop, background processes are killed, and the paper is still written.
 
 ## 8. Turn on long-term memory (mem0)
 
@@ -199,6 +233,7 @@ Lower `--compact-at` (for example `0.5`) to keep prompts shorter and steps faste
 
 ## 10. Before long unattended runs
 
+- With autopilot on, the default, a run uses all the hours you give it. Set `--max-tokens` if your model is billed by the token: it covers all iterations together.
 - Agents' shell commands run in a sandbox on macOS, and on Linux when `bubblewrap` is installed: they write only in the run's folders and cannot read your keys or personal folders. `agen1 doctor` says whether it works on your computer; without one they run **with your user's permissions**. If the data for your question is in a personal folder, add `--allow-read PATH`.
 - Check that `agen1 doctor` reports your model's context window. If it says the server did not report one, set `AGEN1_CONTEXT_LIMIT` (vLLM `max_model_len`).
 - If your GPU serves one request at a time, add `--llm-concurrency 1`.
@@ -214,7 +249,10 @@ Lower `--compact-at` (for example `0.5`) to keep prompts shorter and steps faste
 | `ActionFormatError: Your last reply was cut off at the output limit` | The model tried to write more than one reply holds, even after a retry with twice the room. A cut-off `write_file`/`append_file` is saved up to its last complete line instead (a `recovery` event); other replies are told to write in parts with `append_file`. If it keeps happening, raise `--max-output-tokens`. |
 | `ActionFormatError: ... not valid JSON` / `no JSON` | The model's reply was not an action. Look at the `llm_response` event before the error in `events.jsonl` to see what it wrote. |
 | No build, only a literature paper | agen1 decided the question needs no code; `code_reason` in `plan.json` says why. `--build` (or `/build on`) makes it build. |
+| It tests a hypothesis when you wanted a number, or the reverse | `way_reason` in `plan.json` says why. `--way` (or `/way`) chooses for it. |
+| `... is asked no more: it failed 2 times in a row` | Another model that agen1 asks for its view did not answer in time. The run goes on without it. `--advisors` names others, or `none`. |
 | `The search engine asked for a human visitor` | The search page turned agen1's browser away, and agen1 does not get around that. Set `BRAVE_SEARCH_API_KEY`, or another search page in `AGEN1_SEARCH_URL`. |
+| The page says `Open the address that agen1 ui printed` | The browser does not have the key. Copy the whole address from the terminal, with the part after `#`. |
 | Build phase skipped | Fewer than 30 seconds were left after research. Give the run more time or a smaller `--research-time`. |
 | Benchmarks show `no_metric` | The benchmark did not print its metric. It must print a JSON object on its last line, e.g. `{"accuracy": 0.9}`. |
 | Benchmarks show `fail` | The line below the result says why, such as a missing Python module, and what to do. `agen1 bench RUN_DIR --check` looks for such problems without running anything. |

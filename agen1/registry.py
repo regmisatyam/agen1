@@ -11,12 +11,14 @@ import json
 from pathlib import Path
 
 from .storage import atomic_json
+from .ways import is_open
 
 
 FILE = "preregistration.json"
 HYPOTHESIS_FIELDS = ("statement", "metric", "goal", "target", "baseline", "experiment", "analysis")
-# The values the metric was expected to have, which show that the criterion tests the statement.
-EXPECTED_FIELDS = ("if_true", "if_false")
+# The values the metric was expected to have, which show that the criterion tests the statement, the conditions
+# the verdict depends on, and how the metric follows from them.
+EXPECTED_FIELDS = ("kind", "expected", "if_true", "if_false", "conditions", "formula", "follows")
 CRITERION_FIELDS = ("metric", "goal", "target", "hypothesis")
 
 
@@ -95,6 +97,17 @@ class Registry:
                                    "direction": "amended", "after_measurement": measured, "reason": new["amended"]["reason"]})
         self.save(data)
 
+    def record_conditions(self, hypothesis, registered, missing):
+        """Registered conditions that never ran are a deviation, for as long as the hypothesis's latest result lacks them."""
+        data, hid, revision = self.load(), hypothesis["id"], hypothesis.get("revision", 1)
+        mine = lambda d: d.get("field") == "conditions" and d.get("hypothesis") == hid and d.get("revision", 1) == revision
+        kept = [d for d in data["deviations"] if not mine(d)]
+        if missing:
+            kept.append({"time": now(), "hypothesis": hid, "revision": revision, "benchmark": f"hypothesis {hid}", "field": "conditions", "registered": ", ".join(registered),
+                         "now": ", ".join(c for c in registered if c not in missing) or "none of them", "direction": "dropped", "not_run": missing})
+        if kept != data["deviations"]:
+            self.save({**data, "deviations": kept})
+
     @staticmethod
     def criterion_of(data, hypothesis):
         """The latest registered revision of a hypothesis, or {}."""
@@ -116,6 +129,9 @@ class Registry:
                 # An amended hypothesis is judged by its amended criterion, whatever the manifest still says.
                 judged.append({**benchmark, "goal": own["goal"], "target": own["target"]})
                 continue
+            if is_open(own) and benchmark.get("metric") == own.get("metric") and benchmark.get("target") is not None:
+                # What is only measured cannot miss a target, whatever an engineer wrote into the manifest.
+                benchmark = {**benchmark, "target": None}
             # A benchmark of the hypothesis's own metric is judged by the hypothesis's target when it names
             # none. This comes before the comparison below, which would call the missing target a change.
             if benchmark.get("target") is None and own.get("target") is not None and benchmark.get("metric") == own.get("metric"):
@@ -159,5 +175,5 @@ class Registry:
 
     def summary(self):
         data = self.load()
-        return {"hypotheses": [{k: h.get(k) for k in ("id", "revision", "metric", "goal", "target", "registered", "sha256")} | ({"amended": h["amended"]} if h.get("amended") else {}) for h in data["hypotheses"]],
+        return {"hypotheses": [{k: h.get(k) for k in ("id", "revision", "metric", "goal", "target", "registered", "sha256")} | ({"kind": h["kind"]} if h.get("kind") else {}) | ({"amended": h["amended"]} if h.get("amended") else {}) for h in data["hypotheses"]],
                 "benchmarks": data["benchmarks"], "deviations": data["deviations"]}
