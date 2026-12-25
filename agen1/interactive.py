@@ -19,18 +19,19 @@ from . import ideas
 from .browser import INSTALL_HINT, MODES as BROWSER_MODES, electron_path
 from .sandbox import MODES as SANDBOX_MODES, unavailable as sandbox_unavailable
 from .cli import doctor, execute, run_config, run_parser
-from .config import parse_share
+from .config import parse_advisors, parse_share
 from .dashboard import read_json, render
 from .refine import add_feedback, clear_feedback, load_feedback, outcomes
 from .material_worker import TEXT_FORMATS
 from .materials import extract_material
 from .network import HTTP
+from .ways import WAYS
 
 
 # Run options that describe one run, so they are never saved.
 PER_RUN = frozenset(("topic", "proposal", "material", "hypotheses", "run_dir", "seconds", "refine", "look_ahead"))
-# Settings that last for this session only: the next session should not start in demo mode.
-UNSAVED = frozenset(("demo",))
+# Settings that last for this session only: the next session should not start in demo mode, or put every question to the way that suited one.
+UNSAVED = frozenset(("demo", "way"))
 MATERIAL_FORMATS = TEXT_FORMATS | {".html", ".htm", ".pdf", ".docx"}
 MAX_FILES = 50
 MENTION = re.compile(r"""(?<!\S)@(?:"([^"]+)"|'([^']+)'|(\S+))""")
@@ -42,6 +43,9 @@ HELP = [
     ("/time [2h|90m|1.5h|2d]", "session length, including building and writing"),
     ("/research [auto|40%|45m]", "time for literature research; the rest builds and benchmarks code (auto: the study plan decides)"),
     ("/build [auto|on|off]", "write and run code: auto lets agen1 decide from the question (off: literature paper only)"),
+    ("/way [auto|measure|test|...]", "how it finds the answer: auto lets agen1 choose what suits the question, and change its mind; /way alone lists the ways"),
+    ("/think [on|off]", "stop between the phases to question itself: what is really asked, how sure it is, what would change its mind"),
+    ("/advisors [auto|none|models]", "other models it asks for their view, each alone: auto takes some of your server's; or name them, with commas"),
     ("/reasoning [on|off]", "let the model think before it answers (slower, more tokens)"),
     ("/model [id]", "list the server's models, or pick one"),
     ("/url [base-url]", "the OpenAI-compatible model server, e.g. http://host/v1"),
@@ -79,8 +83,8 @@ HELP = [
     ("/quit", "leave (also Ctrl+D)"),
 ]
 ALIASES = {"exit": "quit", "q": "quit", "h": "help", "?": "help", "settings": "config", "file": "files",
-           "hypotheses": "hypothesis", "material": "add", "attach": "add", "duration": "time", "hours": "time"}
-FLAG_COMMANDS = ("reasoning", "verbose", "demo")
+           "hypotheses": "hypothesis", "material": "add", "attach": "add", "duration": "time", "hours": "time", "ways": "way", "advisers": "advisors", "advisor": "advisors", "adviser": "advisors"}
+FLAG_COMMANDS = ("reasoning", "verbose", "demo", "think")
 
 
 def settings_path():
@@ -266,7 +270,7 @@ class Session:
                     f"{duration(total)}: research, then build and benchmark if the question needs it, then write")
         else:
             plan = f"{duration(total)}: literature research and paper only"
-        return f"{plan} · reasoning {'off' if o['no_reasoning'] else 'on'} · {o['access']} access"
+        return f"{plan}{'' if o['way'] == 'auto' else ' · way: ' + WAYS[o['way']].title.lower()} · reasoning {'off' if o['no_reasoning'] else 'on'} · {o['access']} access"
 
     def attached_line(self):
         parts = []
@@ -467,6 +471,30 @@ class Session:
 
     def cmd_reasoning(self, arg):
         self.flag(arg, "no_reasoning", "Reasoning", invert=True)
+
+    def cmd_think(self, arg):
+        self.flag(arg, "think", "Think")
+
+    def cmd_way(self, arg):
+        if not arg:
+            self.show("Way", "agen1 chooses what suits the question" if self.options["way"] == "auto" else WAYS[self.options["way"]].title.lower())
+            for way in WAYS.values():
+                self.say(f"  {way.id:<10} {self.paint(way.brief, '2')}")
+            return self.say("/way <name> uses one for the studies of this session; /way auto leaves it to agen1.")
+        self.set("way", self.convert(self.option("way"), arg.lower()))
+        way = WAYS.get(self.options["way"])
+        if way and way.code and not self.options["build"]:
+            self.warn("This way runs code, and building is off; /build auto turns it back on")
+        self.ok(f"Way: {way.title.lower()}, for the studies of this session" if way else "Way: agen1 chooses what suits the question")
+
+    def cmd_advisors(self, arg):
+        if arg:
+            named = ",".join(arg.replace(",", " ").split())
+            parse_advisors(named)
+            self.set("advisors", named)
+        value = self.options["advisors"]
+        words = {"auto": "up to three other models of your server; with fewer than two, its own model once more too, as a doubter", "none": "nobody else is asked"}.get(value.lower(), value.replace(",", ", "))
+        self.ok(f"Advisors: {words}") if arg else self.show("Advisors", words)
 
     def cmd_verbose(self, arg):
         self.flag(arg, "verbose", "Verbose")
@@ -833,6 +861,10 @@ def setup_readline(session):
             return [w for w in ("on", "off") if w.startswith(text)]
         if first == "/build":
             return [w for w in ("auto", "on", "off") if w.startswith(text)]
+        if first == "/way":
+            return [w for w in ("auto", *WAYS) if w.startswith(text)]
+        if first == "/advisors":
+            return [w for w in ("auto", "none", *(session.models or [])) if w.startswith(text)]
         if first == "/autopilot":
             return [w for w in ideas.MODES if w.startswith(text)]
         if first == "/sandbox":

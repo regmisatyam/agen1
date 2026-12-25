@@ -24,10 +24,10 @@ from .paper import markdown_table
 from .processes import Processes, command_env, machine_summary, run_command
 from .storage import atomic_json
 from .tools import BROWSER_TOOLS, TOOL_ARGS
+from .ways import GOOD, KINDS as AIMS, SETTLED, called, is_open, kind_of, number_of, same_id, word
 from .workplan import KINDS, MAX_ATTEMPTS, MAX_STEPS, WorkPlan, describe, step_checks
 
 
-VERDICTS = ("supported", "refuted", "inconclusive")
 HIDDEN = SKIPPED_DIRS | LINKED_DIRS
 # Builder actions after which the same action may legitimately be repeated, such as re-running a test.
 NUDGE_EVERY = 12
@@ -177,10 +177,9 @@ def normalize_tasks(value, hypothesis_ids):
         instructions = str(item.get("instructions") or item.get("description") or "").strip()
         if not (title or instructions):
             continue
-        hypothesis = str(item.get("hypothesis") or "").strip().upper()
         kind = str(item.get("kind") or "").strip().lower()
         task = {"title": (title or instructions)[:200], "instructions": (instructions or title)[:3000],
-                "hypothesis": hypothesis if hypothesis in hypothesis_ids else "", "kind": kind if kind in KINDS else "",
+                "hypothesis": same_id(hypothesis_ids, item.get("hypothesis")), "kind": kind if kind in KINDS else "",
                 **({"idea": idea} if re.fullmatch(r"I\d+", idea := str(item.get("idea") or "").strip().upper()) else {}),
                 "ref": str(item.get("id") or "")[:20],
                 "depends_on": [str(d)[:20] for d in item["depends_on"]][:8] if isinstance(item.get("depends_on"), list) else []}
@@ -375,8 +374,15 @@ def fit_result(result, cap):
     return content[:cap]
 
 
-def normalize_hypotheses(items, supplied, known_sources, limit):
-    """Hypotheses with stable IDs and safe fields. User statements are kept verbatim."""
+def expected_range(value):
+    """The two ends of what would not surprise anybody, or None."""
+    ends = [as_number(end) for end in (list(value.values()) if isinstance(value, dict) else value)[:2]] if isinstance(value, (list, dict)) else []
+    return sorted(ends) if len(ends) == 2 and all(map(number, ends)) else None
+
+
+def normalize_hypotheses(items, supplied, known_sources, limit, kind="hypothesis"):
+    """Hypotheses, or aims of another kind (ways.py), with stable IDs and safe fields. User statements are kept verbatim.
+    kind: what an item is that does not say."""
     items = items if isinstance(items, list) else []
     count = len(supplied) if supplied else min(limit, len(items))
     hypotheses = []
@@ -388,8 +394,10 @@ def normalize_hypotheses(items, supplied, known_sources, limit):
         metric = item.get("metric")
         metric = re.sub(r"[^A-Za-z0-9_.-]+", "_", metric.strip())[:64] if isinstance(metric, str) and metric.strip() else "score"
         citations = item.get("citations") if isinstance(item.get("citations"), list) else []
+        named = str(item.get("kind") or "").strip().lower()
+        aim = AIMS["hypothesis"] if supplied else AIMS.get(named) or AIMS[kind]
         hypotheses.append({
-            "id": f"H{len(hypotheses) + 1}", "statement": statement[:1000],
+            "id": f"{aim.letter}{len(hypotheses) + 1}", **({} if aim.name == "hypothesis" else {"kind": aim.name}), "statement": statement[:1000],
             "rationale": str(item.get("rationale") or "")[:2000],
             "citations": [c for c in citations if isinstance(c, str) and c in known_sources][:10],
             "experiment": str(item.get("experiment") or "Design and run a computational experiment that tests the statement against a simple baseline.")[:2000],
@@ -398,21 +406,28 @@ def normalize_hypotheses(items, supplied, known_sources, limit):
                             "a 95% confidence interval, and test the difference from the baseline (paperstats.py: paired when trials share seeds, else Welch; alpha = 0.05).")[:1000],
             "figures": str(item.get("figures") or "")[:600],
             "metric": metric, "goal": item.get("goal") if item.get("goal") in ("max", "min") else "max",
-            "target": as_number(item.get("target")),
+            "target": None if aim.open else as_number(item.get("target")),
             # The conditions the verdict depends on, and how the metric follows from them: skeptic.py looks for each in the results.
             **({"conditions": names} if (names := skeptic.normalize_conditions(item.get("conditions"))) else {}),
             **({"formula": formula} if (formula := " ".join(str(item.get("formula") or "").split())[:300]) else {}),
             # What the metric should be if the statement is true and if it is false: criteria.py checks the target with them.
-            **{key: value for key in ("if_true", "if_false") if (value := as_number(item.get(key))) is not None},
+            # An aim that nothing can prove or refute has the range in which its value would surprise nobody.
+            **({"expected": ends} if aim.open and (ends := expected_range(item.get("expected"))) else {}),
+            **{key: value for key in ("if_true", "if_false") if not aim.open and (value := as_number(item.get(key))) is not None},
             "origin": "user" if supplied else "model"})
     return hypotheses
 
 
 def hypothesis_number(h):
-    return int(h["id"][1:]) if str(h.get("id", ""))[1:].isdigit() else 0
+    return number_of(h.get("id"))
 
 
-def revise_hypotheses(items, previous, results, known_sources, limit, idea=""):
+def renumbered(h, number):
+    """The aim with this number, behind the letter of its kind."""
+    return {**h, "id": f"{kind_of(h).letter}{number}"}
+
+
+def revise_hypotheses(items, previous, results, known_sources, limit, idea="", kind="hypothesis"):
     """A refinement's hypotheses: supported ones carried over unchanged with their results, the
     others revised under the same ID (the next revision, which needs a new result) or replaced by
     new hypotheses with new IDs. Supported results stand even when the scientist leaves them out.
@@ -420,29 +435,31 @@ def revise_hypotheses(items, previous, results, known_sources, limit, idea=""):
     idea: the ID of the idea this iteration takes up. It adds to the study, so everything with a result stays, refuted
     or not, and only what is undecided may be revised. What it adds or revises carries the idea's ID."""
     by_id = {h["id"]: h for h in previous}
-    supported = {hid for hid, r in results.items() if r.get("verdict") in (("supported", "refuted") if idea else ("supported",))}
+    supported = {hid for hid, r in results.items() if r.get("verdict") in (SETTLED if idea else GOOD)}
     kept, revised, used = [], [], set()
     next_id = 1 + max(map(hypothesis_number, previous), default=0)
     for item in items if isinstance(items, list) else []:
         if not isinstance(item, dict):
             continue
-        keep = str(item.get("keep") or "").strip().upper()
+        keep = same_id(by_id, item.get("keep"))
         if keep in supported and keep not in used:
             kept.append(by_id[keep])
             used.add(keep)
             continue
-        fresh = normalize_hypotheses([item], [], known_sources, 1)
+        target = same_id(by_id, item.get("revises"))
+        revises = target and target not in supported and target not in used
+        # What is revised stays what it was: a measurement does not become a hypothesis under the same ID.
+        fresh = normalize_hypotheses([{**item, "kind": kind_of(by_id[target]).name} if revises else item], [], known_sources, 1, kind)
         if not fresh or len(revised) >= limit:
             continue
         h = fresh[0]
-        target = str(item.get("revises") or "").strip().upper()
-        if target in by_id and target not in supported and target not in used:
+        if revises:
             old, record = by_id[target], results.get(target) or {}
             h.update(id=target, revision=old.get("revision", 1) + 1, origin="revised",
                      previous={"statement": old["statement"], "verdict": record.get("verdict", "untested"), "summary": str(record.get("summary", ""))[:600]})
             used.add(target)
         else:
-            h["id"] = f"H{next_id}"
+            h = renumbered(h, next_id)
             next_id += 1
         if idea:
             h["idea"] = idea
@@ -453,4 +470,4 @@ def revise_hypotheses(items, previous, results, known_sources, limit, idea=""):
 
 def retest(previous, results):
     """When the scientist cannot revise: keep supported hypotheses, and test the others again."""
-    return [h if results.get(h["id"], {}).get("verdict") == "supported" else {**h, "revision": h.get("revision", 1) + 1} for h in previous]
+    return [h if results.get(h["id"], {}).get("verdict") in GOOD else {**h, "revision": h.get("revision", 1) + 1} for h in previous]

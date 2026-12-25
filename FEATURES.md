@@ -4,12 +4,19 @@ agen1 is an autonomous research lab that runs on your own model. Give it a quest
 
 ## From question to paper
 - **Study plan first.** It works out the real goal, the key questions, and the success criteria, then checks progress against that plan.
-- **It decides how to answer.** From your question it decides whether code is needed at all, how to split the time, whether figures would help, and which sections the paper has. `--build`, `--research-only`, and `--research-time` decide for it.
+- **It decides how to answer.** From your question it decides whether code is needed at all, how to go about it, how to split the time, whether figures would help, and which sections the paper has. `--build`, `--research-only`, `--way`, and `--research-time` decide for it.
 - **Its own browser.** An Electron browser that only agen1 uses: agents search the web, open pages that need JavaScript, follow links, and use a site's own search, each in its own tab. `--browser show` lets you watch. It only reads: no sign-ins, form posts, or private addresses, and it stops at CAPTCHAs instead of getting around them.
 - **Parallel literature research.** Researchers search arXiv, Semantic Scholar, OpenAlex, and the web, read full-text PDFs, and save findings tied to a source, with checked quotes.
-- **Experiments, not just reviews.** A scientist turns the findings into testable hypotheses. A lead and its engineers write the code, benchmarks, and experiments, run them on your machine, and record the results.
+- **Experiments, not just reviews.** A scientist turns the findings into testable hypotheses, or into measurements, requirements, or whatever else the question needs. A lead and its engineers write the code, benchmarks, and experiments, run them on your machine, and record the results.
 - **A build plan the engine checks.** Every step says how to tell it is done, and the engine looks for itself: an engineer's word is not enough. The plan survives a restart.
 - **A real paper.** `paper.md` and `paper.html` follow IEEE structure, with numbered references, figures and tables, an opening notice that it is an automated draft, not peer reviewed, and a verification-record appendix.
+
+## It thinks for itself
+- **Seven ways of working.** Measure, test hypotheses, explore, build, derive, repeat a published result, or only read: it chooses what suits the question and changes its way when the findings call for that.
+- **It questions itself.** Before the plan, after the reading, after the results, and before the paper it asks what is really asked, what it believes and how surely, what would show it wrong, and what to find out next.
+- **It asks other models.** Those on your server, or any you name. Each answers alone, and it weighs their reasons instead of counting votes. Before the paper they look for what is wrong with its answer.
+- **It says how sure it is.** An answer is called sure only when every aim is decided and there is a reply to the strongest objection. The paper says how its first guess changed.
+- **Opinions stay opinions.** Neither what it believes nor what other models say is ever used as a source or a measurement.
 
 ## Research integrity built in
 - **Pre-registration.** Each hypothesis's metric and target are fixed before any result exists, and later changes are reported as deviations.

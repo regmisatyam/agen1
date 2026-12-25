@@ -24,6 +24,7 @@ import re
 from .benchmarks import number
 from .integrity import NUMBER, OUTCOME_HINT, RESULTS, SEVERITIES, TRIAL_COLUMN, now, result_tables, text_of
 from .network import extract_json
+from .ways import is_open, kind_of, same_id, word
 
 
 MAX_CONDITIONS = 12
@@ -67,6 +68,36 @@ FOLLOW_UP = """Your first hypotheses have been tested. Propose the follow-up tha
 - what the reviews below left open.
 Give each a "follows" key with the ID of the hypothesis whose result it explains, such as "follows":"H1".
 Not a follow-up: the same test with more data, a hypothesis already tested, or a question the sources settle. Each must stand alone and is registered before it runs. Write its statement so that the answer could be no. If the study's question is answered and explained, and nothing that can be run here would change its conclusions, return {"hypotheses":[],"enough":"why"}."""
+
+# What an exploration ends in: its finding is a guess until fresh data was asked.
+CONFIRM = """Your exploration has its results. Nothing it shows is confirmed yet, because the same data suggested it. State what stood out as at most {most} hypotheses, the one that matters most for the study's question first, and design their tests on fresh seeds or on the data that was kept aside: never on what the exploration used.
+Give each a "follows" key with the ID of the exploration that suggested it, such as "follows":"E1". Prefer what would be surprising, and what explains the rest, over what everybody would expect. Write each statement so that the answer could be no. If nothing stood out that is worth a test, return {"hypotheses":[],"enough":"why"}."""
+
+# What the skeptic asks of an aim that is not a hypothesis: about its design, and about its result.
+OF_KIND = {
+    "measurement": ("it predicts nothing and has no target, so never ask for one. Is it the quantity that the question asks about? Does what it is measured on stand for what the question is about? Does everything that is "
+                    "compared go through the same procedure? Would a case with a known value show a faulty procedure?",
+                    "\"answered\" claims only that the numbers can be trusted and answer the question. Look for the wrong quantity, a procedure that treats one side differently, numbers without their uncertainty, "
+                    "and disagreement with a known value"),
+    "exploration": ("it predicts nothing and has no target, so never ask for one. Is the range wide enough for something unexpected to show? Is more than one quantity recorded? Are seeds or data kept aside, to "
+                    "test on them what will stand out?",
+                    "it confirms nothing: a summary that states what stood out as a fact, before it was tested on fresh data, is at least major"),
+    "requirement": ("it says what the thing that is built must do. Can a program decide it? Does it ask for what the question wants, rather than for what is easy to check? Is it checked on cases that are not used "
+                    "while building, and beside the best simple alternative?",
+                    "it is met only by the finished thing, on cases that were not used while building it. A check that the code passes by construction shows nothing"),
+    "derivation": ("it has to follow from its assumptions. Look for the step that does not follow or that hides an assumption, and ask whether the check is independent of the derivation and looks where it would "
+                   "fail first",
+                   "it holds only when the computation did not use it: a check that gets both sides from the same code or formula is critical"),
+    "replication": ("it repeats a published result. Are the source's own settings followed, and every difference named? Could a failure be told apart from a mistake made here?",
+                    "\"not reproduced\" needs the source's settings and a case with a certain result that came out right; otherwise the verdict says more than was shown")}
+
+
+def about_kinds(aims, result=False):
+    """What to ask of the aims here that are not hypotheses, for the end of a reviewer's instructions."""
+    kinds = [kind for kind in dict.fromkeys(kind_of(aim).name for aim in aims) if kind in OF_KIND]
+    if not kinds:
+        return ""
+    return ("\nNot every aim below is a hypothesis. Name each by its ID in \"hypothesis\", and judge it by its kind:\n" + "\n".join(f"- {kind}: {OF_KIND[kind][result]}." for kind in kinds)).replace("?.", "?")
 
 
 # --- Conditions -------------------------------------------------------------------------------
@@ -355,8 +386,8 @@ def accepted(items, ids, material, read):
     """(the reviewer's items that name a hypothesis and quote the material, how many were dropped)."""
     kept, dropped, material = [], 0, squeeze(material)
     for item in items if isinstance(items, list) else []:
-        hid = str(item.get("hypothesis") or "").strip().upper() if isinstance(item, dict) else ""
-        if hid not in ids or not quoted(item.get("quote"), material) or not (made := read(item)):
+        hid = same_id(ids, item.get("hypothesis")) if isinstance(item, dict) else ""
+        if not hid or not quoted(item.get("quote"), material) or not (made := read(item)):
             dropped += 1
             continue
         kept.append({"hypothesis": hid, **made, "quote": " ".join(str(item["quote"]).split())[:400]})
@@ -367,12 +398,13 @@ def clip(value, limit):
     return " ".join(str(value or "").split())[:limit]
 
 
-DESIGN = ("id", "statement", "rationale", "citations", "experiment", "baseline", "analysis", "conditions", "formula", "metric", "goal", "target", "if_true", "if_false",
-          "origin", "follows")
+DESIGN = ("id", "kind", "statement", "rationale", "citations", "experiment", "baseline", "analysis", "conditions", "formula", "metric", "goal", "target", "if_true", "if_false",
+          "expected", "origin", "follows")
 
 
 def design_of(h):
-    return {k: h[k] for k in DESIGN if h.get(k) not in (None, "", [])}
+    # What is only measured is neither to be maximized nor to reach anything.
+    return {k: h[k] for k in DESIGN if h.get(k) not in (None, "", []) and not (k == "goal" and is_open(h))}
 
 
 async def review_designs(engine, hypotheses):
@@ -382,7 +414,7 @@ async def review_designs(engine, hypotheses):
     material = (f"Hypotheses: {json.dumps([design_of(h) for h in hypotheses], ensure_ascii=False)}\n\n"
                 f"Text of the sources they cite:\n{source_texts(engine.store, cited, room // 2)}\n\n"
                 f"Findings: {json.dumps(engine.evidence_view(room // 2), ensure_ascii=False)}")
-    response = await engine.bounded_chat("skeptic", [{"role": "system", "content": DESIGN_REVIEWER},
+    response = await engine.bounded_chat("skeptic", [{"role": "system", "content": DESIGN_REVIEWER + about_kinds(hypotheses)},
                                                      {"role": "user", "content": f"{engine.guidance(4000)}\n\n{material}"}], structured=True)
     read = lambda item: ({"problem": problem, "fix": clip(item.get("fix"), 400)} if (problem := clip(item.get("problem"), 600)) else None)
     return accepted(extract_json(response).get("problems"), {h["id"] for h in hypotheses}, material, read)[0]
@@ -396,7 +428,7 @@ async def review_results(engine, project, hypotheses, results, code_issues=(), e
     """The skeptic's reading of the recorded results: {"time", "findings", "dropped"}."""
     room = max(16_000, min(160_000, engine.context_chars // 2))
     by_id = {h["id"]: h for h in hypotheses}
-    recorded = [{"hypothesis": r["hypothesis"], "verdict": r["verdict"], "summary": r["summary"][:2000], "metrics": r["metrics"],
+    recorded = [{"hypothesis": r["hypothesis"], "verdict": word(by_id.get(r["hypothesis"]), r["verdict"]), "summary": r["summary"][:2000], "metrics": r["metrics"],
                  "registered_conditions": conditions_text(r.get("conditions")) or "none were registered: take them from the statement, experiment, and analysis",
                  **{k: r[k] for k in ("surprise",) if r.get(k)}, "criterion": (r.get("check") or {}).get("problems") or "met or not measured"} for r in results]
     notes = [inert_line(i) for i in inert(project)] + list(noticed)
@@ -410,7 +442,7 @@ async def review_results(engine, project, hypotheses, results, code_issues=(), e
                 + (f"Raised by the earlier review, and worked on since: {json.dumps(raised, ensure_ascii=False)}\n\n" if raised else "")
                 + f"Text of the sources the hypotheses cite:\n{source_texts(engine.store, cited, room // 3)}\n\n"
                 f"Findings: {json.dumps(engine.evidence_view(room // 3), ensure_ascii=False)}")
-    response = await engine.bounded_chat("skeptic", [{"role": "system", "content": RESULTS_REVIEWER},
+    response = await engine.bounded_chat("skeptic", [{"role": "system", "content": RESULTS_REVIEWER + about_kinds(hypotheses, result=True)},
         {"role": "user", "content": f"{engine.guidance(4000)}\nBuild time left for further experiments: {engine.remaining():.0f}s\n\n{material}"}], structured=True)
 
     def read(item):

@@ -30,6 +30,7 @@ import tempfile
 from .benchmarks import LINKED_DIRS, MANIFEST, SKIPPED_DIRS, history, number, snapshot
 from .network import extract_json
 from .processes import run_command
+from .ways import is_open, same_id, word
 
 
 SEED = "1"
@@ -470,7 +471,8 @@ def meets(value, goal, target):
 
 def assess(hypothesis, registry, records, metrics):
     """Whether a hypothesis met the criteria registered before its results: its benchmarks'
-    targets, its own target, and significance of the p-values its engineer reported."""
+    targets, its own target, and significance of the p-values its engineer reported. A measurement has nothing to
+    meet: only numbers that a script made up count against it."""
     hid, revision = hypothesis["id"], hypothesis.get("revision", 1)
     registered = next((h for h in registry["hypotheses"] if h.get("id") == hid and h.get("revision", 1) == revision), hypothesis)
     latest = {}
@@ -479,7 +481,7 @@ def assess(hypothesis, registry, records, metrics):
             latest[record["name"]] = record
     criteria = []
     for name, criterion in registry["benchmarks"].items():
-        if criterion.get("hypothesis") != hid or criterion.get("target") is None:
+        if criterion.get("hypothesis") != hid or criterion.get("target") is None or is_open(hypothesis):
             continue
         metric = criterion.get("metric")
         # The registered metric's latest value, even when the benchmark has since been changed to report another.
@@ -499,15 +501,15 @@ def assess(hypothesis, registry, records, metrics):
     alpha, found = alpha_of(registered), p_values(metrics)
     significance = {"alpha": alpha, "p_values": len(found), "significant_after_holm": holm(found, alpha)} if found else None
     problems = [f"{c['criterion']} was not met (measured {fmt(c['value'])})" for c in criteria if c["met"] is False]
-    if significance and not significance["significant_after_holm"]:
+    if significance and not significance["significant_after_holm"] and not is_open(hypothesis):
         problems.append(f"none of the {len(found)} reported p-values is below alpha = {alpha:g} after Holm correction")
     # A target reached by a number the script itself calls made up is not reached.
     made_up = [r for r in latest.values() if r.get("cause") == "stand_in" and str(r.get("hypothesis") or "").upper() == hid]
     problems += [f"benchmark {r['name']} does not count: {r.get('hint', '')}" for r in made_up]
-    checked = any(c["met"] is not None for c in criteria) or bool(significance) or bool(made_up)
+    checked = any(c["met"] is not None for c in criteria) or bool(significance) and not is_open(hypothesis) or bool(made_up)
     unmeasured = [c["criterion"] for c in criteria if c["met"] is None]
     amended = {"amended": registered["amended"]["reason"]} if registered.get("amended") else {}
-    return {**amended, "checked": checked, "met": (not problems) if checked else None, "criteria": criteria, "significance": significance,
+    return {**amended, **({"open": True} if is_open(hypothesis) else {}), "checked": checked, "met": (not problems) if checked else None, "criteria": criteria, "significance": significance,
             "problems": problems, "unmeasured": unmeasured}
 
 
@@ -518,7 +520,7 @@ def check_text(check):
     doubts = ([f"registered conditions not run: {', '.join(check['not_run'])}"] if check.get("not_run") else []) + (
         ["questioned by the results review"] if check.get("questioned") else [])
     if not check.get("checked"):
-        return "; ".join(["no registered criterion measured"] + doubts)
+        return "; ".join(["no target to meet" if check.get("open") else "no registered criterion measured"] + doubts)
     parts = ["registered criteria met" if check.get("met") else "registered criteria not met"]
     if check.get("unmeasured"):
         parts[0] += f" ({len(check['unmeasured'])} not measured)"
@@ -689,14 +691,14 @@ async def review_code(engine, project, hypotheses, results, manifest):
     files = experiment_code(project, manifest, budget)
     if not files:
         return {"time": now(), "files": [], "issues": [], "dropped": 0}
-    user = (f"Hypotheses: {json.dumps([{k: h.get(k) for k in ('id', 'statement', 'experiment', 'baseline', 'analysis', 'metric')} for h in hypotheses])[:6000]}\n"
-            f"Recorded results: {json.dumps([{k: r.get(k) for k in ('hypothesis', 'verdict', 'summary', 'metrics')} for r in results])[:6000]}\n"
+    by_id = {h["id"]: h for h in hypotheses}
+    user = (f"Hypotheses: {json.dumps([{k: h[k] for k in ('id', 'kind', 'statement', 'experiment', 'baseline', 'analysis', 'metric') if h.get(k)} for h in hypotheses])[:6000]}\n"
+            f"Recorded results: {json.dumps([{**{k: r.get(k) for k in ('hypothesis', 'verdict', 'summary', 'metrics')}, 'verdict': word(by_id.get(r['hypothesis']), r['verdict'])} for r in results])[:6000]}\n"
             f"Benchmarks ({MANIFEST}): {json.dumps(manifest)[:3000]}\n\nCode:\n"
             + "\n\n".join(f"=== {path} ===\n{text}" for path, text in files))
     response = await engine.bounded_chat("code-reviewer", [{"role": "system", "content": AUDITOR}, {"role": "user", "content": user}], structured=True)
     items = extract_json(response).get("issues")
     texts = {path: " ".join(text.split()) for path, text in files}
-    ids = {h["id"] for h in hypotheses}
     issues, dropped = [], 0
     for item in items if isinstance(items, list) else []:
         if not isinstance(item, dict):
@@ -708,8 +710,7 @@ async def review_code(engine, project, hypotheses, results, manifest):
         if path not in texts or severity not in SEVERITIES or len(quote) < 4 or quote not in texts[path]:
             dropped += 1
             continue
-        hypothesis = str(item.get("hypothesis") or "").strip().upper()
-        issues.append({"hypothesis": hypothesis if hypothesis in ids else "", "file": path, "line": quote[:300], "severity": severity,
+        issues.append({"hypothesis": same_id(by_id, item.get("hypothesis")), "file": path, "line": quote[:300], "severity": severity,
                        "problem": " ".join(str(item.get("problem") or "").split())[:600], "fix": " ".join(str(item.get("fix") or "").split())[:400]})
     issues.sort(key=lambda i: SEVERITIES.index(i["severity"]))
     return {"time": now(), "files": [path for path, _ in files], "issues": issues[:20], "dropped": dropped}

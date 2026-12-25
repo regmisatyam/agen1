@@ -319,7 +319,7 @@ class DesignTests(Case):
         self.assertFalse(await phase.follow_up())
         self.assertFalse(await phase.follow_up())
         self.assertEqual(self.roles(), ['scientist'], 'asked once')
-        self.engine.phase_deadline = time.monotonic() + 1200
+        self.engine.phase_deadline, self.config.demo = time.monotonic() + 1200, False
         self.assertFalse(await self.phase(scientist=[{'hypotheses': [self.NEW]}]).follow_up())
         self.engine.phase_deadline = self.engine.build_deadline
         self.config.hypotheses = ['My own statement.']

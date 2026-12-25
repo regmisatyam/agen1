@@ -29,10 +29,11 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit
 import urllib.request
 import webbrowser
 
-from . import __version__, ideas, refine, storage
+from . import __version__, ideas, mind, refine, storage
 from .activity import Activity, one_line
 from .benchmarks import history, standings
 from .dashboard import read_json
+from .ways import WAYS, called, is_open, kind_of, word
 
 
 APP = Path(__file__).with_name("ui_app")
@@ -190,12 +191,29 @@ class Lab:
                 # Steps the lead has planned and nobody has begun.
                 "planned": [{k: s.get(k) for k in ("id", "title", "hypothesis", "idea") if s.get(k)} for s in plan.get("steps") or [] if isinstance(s, dict) and s.get("status") == "pending"] if state != "finished" else [],
                 "ideas": [{**idea, "links": self.links(directory, idea.get("sources") or [])} for idea in ideas.load(directory)], "mode": ideas.mode(directory, os.getenv("AGEN1_AUTOPILOT") or "on"), "next": None if live else (read_json(directory / "summary.json", {}) or {}).get("next"),
-                "messages": [m for m in refine.load_feedback(directory)["run"] if m.get("source") != "verifier"], "papers": self.papers(directory)}
+                "messages": [m for m in refine.load_feedback(directory)["run"] if m.get("source") != "verifier"], "papers": self.papers(directory), "belief": self.belief(directory)}
         last = (view["activity"]["sessions"] or [{}])[-1]
         view["stopping"] = held and ((directory / storage.STOP).exists() or bool(not starting and last.get("stopping") and not last["end"]))
         if not live and (said := self.last_words(directory)):
             view["error"] = said
         return view
+
+    def belief(self, directory):
+        """What the lab thinks the answer is, for the top of the page; None while it has none."""
+        answer = mind.load(directory)["answer"]
+        return {k: answer.get(k) for k in ("text", "sure", "moment")} if answer.get("text") else None
+
+    def thoughts(self, name):
+        """What the lab thinks and why, how it works on the question, what it asks itself, and what other models told it."""
+        directory = self.directory(name)
+        state, strategy = mind.load(directory), (read_json(directory / "plan.json", {}) or {}).get("strategy")
+        strategy, chosen = strategy if isinstance(strategy, dict) else {}, state["way"]
+        # The plan, or what was read, may have found that the study has to go another way than the one it wanted.
+        now = WAYS.get(strategy.get("way") or chosen.get("id"))
+        if now:
+            own = chosen.get("id") == now.id
+            state["way"] = {**(chosen if own else {}), "id": now.id, "title": now.title, "brief": now.brief, "why": chosen.get("why") if own else strategy.get("way_reason") or strategy.get("code_reason") or ""}
+        return {**state, "way": state["way"] if now else None, "titles": {way.id: way.title for way in WAYS.values()}}
 
     def links(self, directory, wanted):
         """Titles and addresses of these sources. The file with all of a run's sources can be large: it is read only for one not asked for before."""
@@ -230,7 +248,7 @@ class Lab:
             raise Missing(str(error)) from None
 
     def results(self, name):
-        """What came out: the question's parts, each hypothesis with its verdict and what speaks against it, benchmarks, figures, and tables."""
+        """What came out: the question's parts, each hypothesis or other aim with its verdict and what speaks against it, benchmarks, figures, and tables."""
         directory = self.directory(name)
         load = lambda file, default: read_json(directory / file, default) or default
         plan, saved, recorded = load("plan.json", {}), load("hypotheses.json", {}).get("hypotheses") or [], load("results.json", [])
@@ -240,8 +258,9 @@ class Lab:
         hypotheses = []
         for h in saved:
             result = latest.get(h["id"], {})
-            check = result.get("check") or {}
-            hypotheses.append({**{k: h[k] for k in ("id", "statement", "experiment", "baseline", "metric", "goal", "target", "idea", "origin", "follows") if h.get(k) is not None}, "verdict": result.get("verdict", "untested"),
+            check, verdict = result.get("check") or {}, result.get("verdict", "untested")
+            hypotheses.append({**{k: h[k] for k in ("id", "statement", "experiment", "baseline", "metric", *(() if is_open(h) else ("goal", "target")), "idea", "origin", "follows") if h.get(k) is not None}, "verdict": verdict,
+                               "kind": kind_of(h).name, "word": word(h, verdict),
                                "summary": result.get("summary", ""), "time": result.get("time"), "surprise": result.get("surprise"), "met": check.get("met"), "problems": check.get("problems") or [], "doubts": doubts.get(h["id"], [])})
         benchmarks = [{**{k: row["latest"].get(k) for k in ("status", "value", "target", "goal", "metric", "hypothesis")}, "name": row["name"], "best": row["best"], "runs": row["runs"]} for row in standings(history(directory))]
         figures = [{**{k: f.get(k) for k in ("id", "kind", "caption", "hypothesis", "markdown") if f.get(k)}, **({"url": self.signed(name, "figures", Path(f["file"]).name)} if f.get("file") else {})}
@@ -255,7 +274,7 @@ class Lab:
             checks.append(f"A code review of {len(review['files'])} files " + (f"found {serious} serious problem{'s' * (serious > 1)}" if serious else "found no serious problem"))
         if claims.get("checked"):
             checks.append(f"{claims['checked']} claims of the paper checked: {claims.get('supported', 0)} supported, {claims.get('corrected', 0)} corrected, {claims.get('removed', 0)} removed")
-        return {"goal": plan.get("goal", ""), "questions": [q.get("question") for q in plan.get("questions") or [] if isinstance(q, dict)], "hypotheses": hypotheses, "benchmarks": benchmarks,
+        return {"goal": plan.get("goal", ""), "questions": [q.get("question") for q in plan.get("questions") or [] if isinstance(q, dict)], "hypotheses": hypotheses, "called": called(saved, 2) if saved else "", "benchmarks": benchmarks,
                 "figures": figures, "checks": checks}
 
     def papers(self, directory):
@@ -289,7 +308,8 @@ class Lab:
     def settings(self):
         options = self.session().options
         return {"hours": options["hours"] or 1, "autopilot": options["autopilot"] or os.getenv("AGEN1_AUTOPILOT") or "on", "model": options["model"], "base_url": options["base_url"],
-                "build": "never" if not options["build"] else "always" if options["must_build"] else "auto"}
+                "build": "never" if not options["build"] else "always" if options["must_build"] else "auto", "way": options["way"], "advisors": options["advisors"], "think": options["think"],
+                "ways": [{"id": way.id, "title": way.title, "brief": way.brief} for way in WAYS.values()]}
 
     def models(self, base_url=None):
         """Whether the model server answers, and what it serves."""
@@ -330,9 +350,16 @@ class Lab:
             if values["build"] not in WHAT_BUILDS:
                 raise ValueError("build is auto, always, or never")
             chosen["build"], chosen["must_build"] = WHAT_BUILDS[values["build"]]
-        for key in ("model", "base_url"):
+        for key in ("model", "base_url", "way", "advisors"):
             if text := words(values.get(key), 2000):
                 chosen[key] = text
+        way = WAYS.get(chosen.get("way"))
+        if way and (chosen.get("build") is False if way.code else chosen.get("must_build")):
+            raise ValueError(f"\"{way.title}\" " + ("runs code, and you chose that this study runs none" if way.code else "runs no code, and you chose that this study always does") + ". Change one of the two")
+        if way and way.id != "test" and words(values.get("hypotheses")):
+            raise ValueError(f"Hypotheses are for \"{WAYS['test'].title}\". Choose that, or let agen1 choose, or leave them out")
+        if isinstance(values.get("think"), bool):
+            chosen["think"] = values["think"]
         if values.get("demo") is True:
             chosen["demo"] = True
         return chosen
@@ -445,6 +472,7 @@ GET = [(re.compile(path), answer) for path, answer in (
     (rf"/api/run/{NAME}/job/{NUMBER}", lambda lab, query, name, job: lab.job(name, int(job))),
     (rf"/api/run/{NAME}/event/{NUMBER}/{NUMBER}", lambda lab, query, name, at, size: lab.event(name, int(at), int(size))),
     (rf"/api/run/{NAME}/results", lambda lab, query, name: lab.results(name)),
+    (rf"/api/run/{NAME}/mind", lambda lab, query, name: lab.thoughts(name)),
     (rf"/run/{NAME}/paper/{NUMBER}", lambda lab, query, name, iteration: lab.paper(name, int(iteration))),
     (rf"/run/{NAME}/figures/{NAME}", lambda lab, query, name, file: lab.figure(name, file)))]
 POST = [(re.compile(path), answer) for path, answer in (

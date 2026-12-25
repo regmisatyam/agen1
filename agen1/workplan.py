@@ -16,6 +16,7 @@ from . import evidence
 from .benchmarks import history, number
 from .processes import run_command
 from .storage import atomic_json
+from .ways import AIM_ID, same_id
 
 
 FILE = "workplan.json"
@@ -61,7 +62,7 @@ def parse_check(value):
     text = " ".join(value.split())
     if match := re.match(rf"^({'|'.join(CHECK_KINDS)})\s*[:=]\s*(.+)$", text, re.I):
         return tidy({match[1].lower(): match[2].strip().strip("`'\"")})
-    if (match := re.search(r"\b(H\d+)\b", text)) and re.search(r"\b(result|recorded|verdict)\b", text, re.I):
+    if (match := re.search(rf"\b({AIM_ID})\b", text)) and re.search(r"\b(result|recorded|verdict)\b", text, re.I):
         return {"result": match[1]}
     if (match := re.search(DATA_FILE, text)) and re.search(r"\b(exists?|saved|written|created|contains?|produced)\b", text, re.I):
         return {"file": match[0]}
@@ -72,7 +73,7 @@ def parse_check(value):
 
 def tidy(check):
     if "result" in check:
-        match = re.search(r"H\d+", str(check["result"]), re.I)
+        match = re.search(AIM_ID, str(check["result"]), re.I)
         return {"result": match[0].upper()} if match else None
     if "file" in check:
         # Paths are inside project/ already; models often name it anyway.
@@ -98,7 +99,9 @@ def step_checks(item, hypothesis_ids):
     checks = []
     for value in raw[:6]:
         check = parse_check(value)
-        if check and check not in checks and (check.get("result") in hypothesis_ids if "result" in check else True):
+        if check and "result" in check:
+            check = {"result": same_id(hypothesis_ids, check["result"])}
+        if check and check not in checks and check.get("result") != "":
             checks.append(check)
     if checks:
         return checks, True

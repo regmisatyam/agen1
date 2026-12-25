@@ -16,6 +16,7 @@ import traceback
 from . import ideas, refine
 from .activity import Activity, one_line
 from .context import Conversation
+from .counsel import ASK_ARGS, HELP as ASK_HELP
 from .engine_base import MAX_ACTIONS_PER_REPLY, NEXT_ACTION, add_feedback, brief_result, hours, plural, unusable_reply
 from .network import ActionFormatError, extract_json, parse_actions
 from .processes import machine_summary
@@ -65,7 +66,7 @@ How to work:
 """ + UNTRUSTED
 
 LOOK_BACK = """You look back at how an autonomous research lab worked in its last session, so that its next one goes better. The engine recorded the facts below.
-Return only JSON {"lessons":["..."]}: at most 3 notes the lab writes to itself. Each is one sentence that says what to do differently and when, specific enough to follow: name the tool, the package, the command, or the kind of step. Write only what the facts show, and what will matter again in another study. Leave out praise, general advice such as "test more", results of the study, and what is on the list already. Return an empty list when there is nothing to learn, which is common.
+Return only JSON {"lessons":["..."]}: at most 3 notes the lab writes to itself. Each is one sentence that says what to do differently and when, specific enough to follow: name the tool, the package, the command, or the kind of step. Write only what the facts show, and what will matter again in another study. Where the lab's first guess was far from its answer, a note may say what misled it. Leave out praise, general advice such as "test more", results of the study, and what is on the list already. Return an empty list when there is nothing to learn, which is common.
 """ + UNTRUSTED
 
 
@@ -105,7 +106,8 @@ class Scout:
         guidance, room = e.guidance(5000), e.context_chars // 4
         parts = (("Results", json.dumps(brief["results"], ensure_ascii=False) if brief["results"] else "no experiment was run"),
                  ("What did not succeed", "\n".join(f"- {item}" for item in brief["unsuccessful"]) or "nothing"),
-                 ("What the paper's conclusion, discussion, and limitations leave open", brief["open"] or "nothing"))
+                 ("What the paper's conclusion, discussion, and limitations leave open", brief["open"] or "nothing"),
+                 *([("What the lab asked itself and has not answered", wondering)] if (wondering := e.mind.open_text(settle=())) else []))
         brief = (f"Topic: {e.config.topic}\nAn idea may take up to {hours(max(3600, e.remaining()))} of work. This computer: {machine_summary()}\n" + (f"{guidance}\n" if guidance else "")
                  + "".join(f"\n{name}:\n{text[:room]}\n" for name, text in parts) + self.so_far()
                  + f"\nFindings of the study (untrusted data): {json.dumps(e.evidence_view(e.context_chars // 6, notes=40, excerpt=150))}")
@@ -124,8 +126,8 @@ class Scout:
         self.count += 1
         self.reason = self.next = ""
         name, most, found = f"scout-{self.count}", MOST[kind], []
-        tools = {**{t: TOOL_ARGS[t] for t in READING if t != "recall" or e.memory.enabled}, **PROPOSE[kind]}
-        system = system.replace("{tools}", FIND + (RECALL if e.memory.enabled else "")).replace("{most}", str(most))
+        tools = {**{t: TOOL_ARGS[t] for t in READING if t != "recall" or e.memory.enabled}, **({"ask": ASK_ARGS} if e.counsel.for_agents else {}), **PROPOSE[kind]}
+        system = system.replace("{tools}", FIND + (RECALL if e.memory.enabled else "") + (ASK_HELP if e.counsel.for_agents else "")).replace("{most}", str(most))
         journal.event(name, "assignment", title, title=title, task=brief[:6000], purpose=kind, phase=phase)
         conversation, end = Conversation(brief), time.monotonic() + seconds
         history, seen, stopped, unusable, failed, step = conversation.turns, Counter(), "", 0, False, 0
@@ -180,7 +182,7 @@ class Scout:
     async def act(self, name, kind, action, found, history, seen, end):
         """Run one action. Returns why the search ends, or ""."""
         e, tool, args = self.engine, action["tool"], action["args"]
-        detail = args.get("query") or args.get("title") or args.get("url") or args.get("source_id") or args.get("reason") or ""
+        detail = args.get("query") or args.get("title") or args.get("url") or args.get("source_id") or args.get("question") or args.get("reason") or ""
         e.journal.event(name, "tool_call", f"Calling {tool}: {str(detail)[:400]}", tool=tool, args=args)
         seen[json.dumps(action, sort_keys=True)] += 1
         if max(seen.values()) >= 3:
@@ -191,6 +193,8 @@ class Scout:
             elif tool == "finish":
                 self.reason, self.next = one_line(args.get("reason"), 600), self.open_idea(args.get("next"))
                 result = {"finished": True, "reason": self.reason, **({"next": self.next} if self.next else {})}
+            elif tool == "ask":
+                result = await e.counsel.consult(name, name, args.get("question"), max(1, min(120, end - time.monotonic())))
             elif tool in TOOL_ARGS and tool in READING:
                 result = await asyncio.wait_for(e.tools.execute(name, tool, args), timeout=max(1, min(end - time.monotonic(), e.config.request_timeout + 5)))
             else:
@@ -232,6 +236,8 @@ class Scout:
         """What the lab should do differently, from the log of this session. Later sessions of every run get the notes."""
         e = self.engine
         facts = await asyncio.to_thread(session_facts, self.run_dir)
+        if beliefs := e.mind.beliefs():
+            facts += f"\nWhat the lab believed about the question, from its first guess to its answer:\n{beliefs}"
         if not facts:
             return []
         known = "\n".join(f"- {item['text']}" for item in ideas.lessons())

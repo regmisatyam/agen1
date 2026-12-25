@@ -84,6 +84,20 @@ header > .bar .mark { margin-top: 3px; }
 .phases li[data-is=running] { color: var(--text); font-weight: 600; }
 .phases li[data-is=done] { color: var(--text); }
 
+/* What it thinks, at the top of the page: two lines of it. */
+.belief { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; width: 100%; padding: 0; border: 0; background: none; text-align: left; overflow-wrap: anywhere; }
+.belief b { margin-right: 8px; font-weight: 600; }
+.belief span { color: var(--quiet); }
+.belief:hover span { color: var(--text); }
+.sure { display: inline-flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 550; }
+.bars { display: inline-flex; gap: 3px; }
+.bars i { width: 14px; height: 6px; border-radius: 3px; background: var(--line); }
+.bars i.on { background: var(--accent); }
+.answer { font-size: 17px; line-height: 1.45; max-width: 80ch; overflow-wrap: anywhere; }
+#panel-thinking p, .dots li { max-width: 88ch; overflow-wrap: anywhere; }
+#panel-thinking p > b:first-child { margin-right: 5px; }
+.dots { display: grid; gap: 4px; margin-top: 4px; padding-left: 18px; list-style: disc; }
+
 .choice { display: inline-flex; justify-self: start; padding: 3px; border-radius: 10px; background: var(--sunk); border: 1px solid var(--line); }
 .choice button { padding: 4px 13px; border: 0; border-radius: 7px; background: none; font-size: 14px; white-space: nowrap; }
 .choice button[aria-pressed=true] { background: var(--card); font-weight: 600; box-shadow: 0 1px 3px rgb(0 0 0 / .16); }
@@ -192,6 +206,7 @@ details.told ul { display: grid; gap: 6px; font-size: 14px; }
   .planned { grid-template-columns: 16px minmax(0, 1fr); }
   .planned .who { display: none; }
   .inside { padding-left: 14px; }
+  .tabs { gap: 14px; }
   .choice { flex-wrap: wrap; }
   .choice button { padding: 4px 9px; }
   .step .detail { padding-left: 6px; }

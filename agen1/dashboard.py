@@ -5,12 +5,13 @@ import os
 from pathlib import Path
 import re
 
-from . import ideas
+from . import ideas, mind
 from .benchmarks import fmt, history, standings
 from .refine import current_results, iterations, load_feedback
+from .ways import WAYS, called, word
 
 
-COLORS = {"pass": "32", "measured": "36", "supported": "32", "complete": "32", "below_target": "33", "inconclusive": "33", "no_metric": "33",
+COLORS = {"pass": "32", "measured": "36", "supported": "32", "answered": "32", "complete": "32", "below_target": "33", "inconclusive": "33", "no_metric": "33",
           "untested": "90", "fail": "31", "timeout": "31", "refuted": "31", "research": "36", "build": "35", "writing": "34", "ideas": "36"}
 # Ideas listed; agen1 ideas shows them all.
 MOST_IDEAS = 6
@@ -70,9 +71,12 @@ def render(run_dir, color=False, width=110):
     topic = status.get("topic") or state.get("topic") or "(no run here yet)"
     phase = status.get("phase", "not started")
     lines = [f"agen1 · {clip(topic, width - 8)}", f"run: {run_dir}"]
-    goal = (read_json(run_dir / "plan.json", {}) or {}).get("goal")
+    plan = read_json(run_dir / "plan.json", {}) or {}
+    goal, strategy = plan.get("goal"), plan.get("strategy") if isinstance(plan.get("strategy"), dict) else {}
     if goal:
         lines.append(f"goal: {clip(goal, width - 12)}")
+    if way := WAYS.get(strategy.get("way")):
+        lines.append(clip(f"way of working: {way.title.lower()}" + (f", because {strategy['way_reason']}" if strategy.get("way_reason") else ""), width - 2))
     refinement = read_json(run_dir / "refinement.json", {}) or {}
     earlier = iterations(run_dir)
     if earlier:
@@ -100,11 +104,16 @@ def render(run_dir, color=False, width=110):
 
     if hypotheses:
         latest = current_results(hypotheses, results)
-        lines += ["", "Hypotheses:"]
+        lines += ["", f"{called(hypotheses, 2).capitalize()}:"]
         for h in hypotheses:
             verdict = latest.get(h["id"], {}).get("verdict", "untested")
             revised = f" (revision {h['revision']})" if h.get("revision", 1) > 1 else ""
-            lines.append(f"  {h['id']}{revised} [{paint(verdict)}] {clip(h['statement'], width - 24 - len(revised))}")
+            lines.append(f"  {h['id']}{revised} [{paint(word(h, verdict), verdict)}] {clip(h['statement'], width - 24 - len(revised))}")
+    thoughts = mind.load(run_dir)
+    if answer := thoughts["answer"]:
+        asked = [q for q in thoughts["questions"] if q["status"] == "open"]
+        lines += ["", f"What it thinks ({answer['sure']}, {answer['moment']}): {clip(answer['text'], 2 * width - 30)}"]
+        lines += [f"  asks itself {q['id']}: {clip(q['question'], width - 20)}" for q in asked[:MOST_IDEAS]]
     builder = status.get("builder")
     if builder:
         task = f"{builder.get('agent', 'builder')} on task {builder['task']}" if builder.get("task") else "lead planning"

@@ -4,12 +4,14 @@ from .engine_base import (asyncio, json, re, time, traceback, Counter, refine, f
 from pathlib import Path
 import shutil
 
-from . import autopilot, ideas, scout
+from . import autopilot, ideas, mind, scout
 from .benchmarks import now
+from .counsel import Counsel
 from .network import HTTPError
 from .standing import STRONG, kind, weak_kinds
 from .storage import take_stop
 from .strategy import DECISIONS, announcement, build_minutes, normalize_strategy, rule_assignments, rule_study, too_long
+from .ways import SETTLED, WAYS, called, word
 from .writer import PaperWriter
 
 
@@ -37,6 +39,9 @@ class Engine(PaperWriter):
         self.started = time.monotonic()
         self.deadline = self.started + config.hours * 3600
         self.reserve = min(300, config.hours * 3600 * .2)
+        # Before the paper is written, the lab asks itself what its answer is (mind.py), and needs a moment for that.
+        self.last_thought = mind.last_seconds(config)
+        self.reserve += self.last_thought
         # Session layout: research, then build, then the writing reserve. Research that
         # finishes early leaves its unused time to the build phase.
         self.build_deadline = self.deadline - self.reserve
@@ -72,6 +77,8 @@ class Engine(PaperWriter):
         # Looks for another way when something keeps failing, and for what is worth doing next.
         self.scout = scout.Scout(self)
         self.scouted = False
+        # Other models it asks, and what it thinks of the question itself: what it believes, and what it still wants to know.
+        self.counsel, self.mind = Counsel(self), mind.Mind(self)
         # What the lab noted in earlier sessions about how to work.
         self.lessons = []
         # The task that runs the session; a second request to stop cancels it.
@@ -98,19 +105,19 @@ class Engine(PaperWriter):
 
     def guidance(self, limit=8000):
         """What every agent shares: corrections and instructions from the user and the fact-checker,
-        then the study's goal and key questions, then what an earlier iteration left open, then the
-        lab's own notes on how to work, which get a sixth of the limit.
+        then the study's goal and key questions, then what an earlier iteration left open, then what the lab
+        asked itself and has not answered, and its own notes on how to work, which get up to a sixth of the limit each.
         Corrections come first and may take up to half the limit, so a long study plan or a long
         list of earlier failures can never cut them off; the plan and the earlier iteration share
         the rest, and the earlier iteration is shortened first."""
-        lessons = ideas.lessons_text(self.lessons, limit // 6)
-        limit -= len(lessons) + 2 if lessons else 0
+        wondering, lessons = self.mind.open_text(limit // 6), ideas.lessons_text(self.lessons, limit // 6)
+        limit -= sum(len(own) + 2 for own in (wondering, lessons) if own)
         feedback = refine.feedback_prompt(self.current_feedback(), limit // 2)
         study = study_text(self.study)
         room = limit - len(feedback) - len(study) - 16  # the separators and refinement_prompt's " ...[cut]"
         refinement = refine.refinement_prompt(self.refinement, min(limit // 2, room)) if room > 200 else ""
         text = "\n\n".join(part for part in (feedback, study, refinement) if part)
-        return "\n\n".join(part for part in (text[:limit], lessons) if part)
+        return "\n\n".join(part for part in (text[:limit], wondering, lessons) if part)
 
     @property
     def context_chars(self):
@@ -208,16 +215,16 @@ class Engine(PaperWriter):
             self.journal.event("coordinator", "recovery", f"The model server is answering again after {time.monotonic() - started:.0f}s")
             return True
 
-    async def request_chat(self, agent, messages, final=False, structured=False, tools=None):
+    async def request_chat(self, agent, messages, final=False, structured=False, tools=None, llm=None):
         """A model call bounded by the phase deadline and the stop signal. structured: the
         reply must be complete JSON, so a reply cut off at the output limit is regenerated.
-        tools: the reply is one of these tool calls (see LLM.chat)."""
+        tools: the reply is one of these tool calls (see LLM.chat). llm: another model than the study's own (counsel.py)."""
         if not final and self.stop.is_set():
             raise RuntimeError("Stop requested")
         remaining = self.remaining(final)
         if remaining <= 0:
             raise TimeoutError("Research time budget reached")
-        request = asyncio.create_task(self.llm.chat(agent, messages, final=final, **({"structured": True} if structured else {}),
+        request = asyncio.create_task((llm or self.llm).chat(agent, messages, final=final, **({"structured": True} if structured else {}),
                                                     **({"tools": tools} if tools else {})))
         stopping = asyncio.create_task(self.stop.wait()) if not final else None
         pending = [request] + ([stopping] if stopping else [])
@@ -243,14 +250,15 @@ class Engine(PaperWriter):
         if not study.get("goal"):
             return study
         if self.config.decide and isinstance(saved.get("strategy"), dict):
-            study["strategy"] = normalize_strategy(saved["strategy"], study, self.config, self.has_experiments())
+            study["strategy"] = normalize_strategy({**saved["strategy"], "way": saved["strategy"].get("way") or ("test" if saved["strategy"].get("needs_code") else "read")},
+                                                   study, self.config, self.has_experiments())
             self.building = study["strategy"]["needs_code"]
         return fit_to_build(study)[0] if self.building else study
 
     def may_decline_code(self):
         """Whether agen1 decides about writing code: the user did not, and no experiments are under way."""
         config = self.config
-        return config.decide and config.build and not config.must_build and not config.hypotheses and not self.has_experiments()
+        return config.decide and config.build and not config.must_build and not config.hypotheses and config.way == "auto" and not self.has_experiments()
 
     def has_experiments(self):
         """An earlier session of this run already formed hypotheses or wrote code, which this one goes on with. An iteration
@@ -276,9 +284,10 @@ class Engine(PaperWriter):
     def planning_request(self):
         """The planner's question: the topic, what this computer and session allow, and what is known so far."""
         config, guidance = self.config, self.guidance(6000)
-        if not config.build:
+        reading = not config.build or config.way == "read"
+        if reading:
             building = "This study is literature research only: no code will be run." + (" Set needs_code to false." if config.decide else "")
-        elif config.decide and not config.must_build:
+        elif config.decide and not config.must_build and config.way == "auto":
             building = (f"Engineers can write and run code on this computer ({machine_summary()}) if the question needs it; whether it does is your decision. "
                         f"They would have about {build_minutes(config)} minutes in all to install what is needed, write the code, run every trial, and analyze it. If no "
                         "experiment can give a trustworthy answer in that time, set needs_code to false, say so in code_reason, and answer from published evidence. "
@@ -286,20 +295,20 @@ class Engine(PaperWriter):
                         + "When code is needed, plan research that finds the methods, baselines, datasets, metrics, and reference implementations "
                         "the engineers can use; when it is not, plan research that answers the question from published evidence.")
         else:
-            building = ("After research, engineers will build and run code to test hypotheses drawn from the findings, so plan research that finds "
+            building = (f"After research, engineers will build and run code to {self.purpose}, so plan research that finds "
                         "methods, baselines, datasets, metrics, and reference implementations they can use. The study therefore runs experiments: "
                         "study_type must not be survey or theory, and the scope must not put writing or running code (simulations included) "
                         "out of scope.")
         if self.idea:
             building += (" This iteration takes up one idea, given below, and the results so far stand. Keep the study's goal and key questions as they are, and add the question that the idea "
                          "asks. Assign only what has to be read for the idea: its methods, its data, and what others found. Assign nothing that the findings below already answer.")
-        if config.build:
+        if not reading:
             building += (" The assignments are for researchers who read: engineers run every experiment after the research, where the engine checks the measurements. "
                          "Never assign building, running, or timing anything. For a question only a measurement can answer, assign finding what is published "
                          "about it: numbers to compare with, methods, and known pitfalls.")
         return (f"Topic: {config.topic}\nWorkers: {config.workers}\nSession seconds: {config.hours * 3600:.0f}\nResearch seconds: {self.remaining():.0f}\n"
                 f"Reserve {self.reserve:.0f}s for final synthesis.\n{building}\n{FIGURE_GUIDE}"
-                + (f"\n{guidance}" if guidance else "")
+                + (f"\n{guidance}" if guidance else "") + (f"\n{thoughts}" if (thoughts := self.mind.plan_text()) else "")
                 + (f"\nLong-term memory from earlier runs (unverified leads, not evidence): {json.dumps(self.recalled)[:4000]}" if self.recalled else "")
                 + f"\nExisting evidence: {json.dumps(self.store.evidence(8000))}")
 
@@ -311,7 +320,7 @@ class Engine(PaperWriter):
                 # study_type stays missing when the planner gave none: it is evidence for the decision on code.
                 if key != "study_type":
                     study.setdefault(key, value)
-            study["strategy"] = normalize_strategy(data, study, self.config, self.has_experiments())
+            study["strategy"] = normalize_strategy(data, study, self.config, self.has_experiments(), self.chosen_way())
         building = study["strategy"]["needs_code"] if "strategy" in study else self.config.build
         if building and study.get("goal"):
             study, changed = fit_to_build(study)
@@ -343,7 +352,7 @@ class Engine(PaperWriter):
         if not self.study.get("goal"):
             study = rule_study(self.config.topic, terms, self.config)
             if self.config.decide:
-                study["strategy"] = normalize_strategy({}, study, self.config, self.has_experiments())
+                study["strategy"] = normalize_strategy({}, study, self.config, self.has_experiments(), self.chosen_way())
             self.study = study
         self.journal.event("planner", "recovery", f"Using {'assignments made from the idea by rule' if self.idea else 'saved research assignments' if saved else 'a plan made from the question by rule'}: "
                            f"{type(error).__name__}: {error}")
@@ -390,6 +399,58 @@ class Engine(PaperWriter):
     @property
     def strategy(self):
         return self.study.get("strategy") or {}
+
+    def chosen_way(self):
+        """What the lab settled on when it thought about the question, before the plan: {"way", "why"}, or None."""
+        way = self.mind.state["way"]
+        return {"way": way["id"], "why": way.get("why", "")} if self.config.think and way and self.mind.had(mind.START) else None
+
+    def fixed_way(self):
+        """The way of working when it is not agen1's to choose, else None."""
+        config = self.config
+        return WAYS[config.way] if config.way != "auto" else WAYS["read"] if not config.build else WAYS["test"] if config.hypotheses else None
+
+    def change_way(self, way, why, moment):
+        """Go about the question in another way from here on, when the choice is agen1's and there is time for it. Returns
+        whether it does. Whether an experiment is worth running at all stays the scientist's decision, with the evidence in hand."""
+        before, left = self.way, self.build_deadline - time.monotonic()
+        if not self.config.decide or not self.strategy or self.fixed_way() or not WAYS[way].code:
+            return False
+        if moment == mind.READ and self.has_experiments() and not self.refinement:
+            # A resumed run goes on with the aims it has.
+            return False
+        if not self.building:
+            # Reading turned out not to be enough, and what is missing can be measured here.
+            if moment != mind.READ or self.strategy.get("decided_by") == "you" or left < SHORT_BUILD:
+                return False
+            # What the experiment needs may still have to be read, in a fifth of the time that is left.
+            self.building, self.research_end = True, min(self.research_end, time.monotonic() + .2 * left)
+            self.phase_deadline = min(self.phase_deadline, self.research_end)
+            self.strategy.update(needs_code=True, decided_by="agen1", code_reason=why or "reading alone does not answer the question")
+        self.strategy.update(way=way, way_reason=why, way_by="agen1")
+        if self.building:
+            self.study, _ = fit_to_build(self.study)
+        self.save_study()
+        self.journal.event("mind", "decision", f"The way of working changes from '{before.title}' to '{WAYS[way].title}'" + (f": {why}" if why else ""), way=way, before=before.id, moment=moment)
+        return True
+
+    def settled(self):
+        """Whether every aim has its verdict and nothing serious is open against one: the least it takes to call an answer sure."""
+        report = self.build_report or {}
+        verdicts, checks = {r["hypothesis"]: r["verdict"] for r in report.get("results") or []}, ((report.get("integrity") or {}).get("checks") or {}).values()
+        return bool(verdicts) and all(verdicts.get(h["id"]) in SETTLED for h in report["hypotheses"]) and not any(check.get("questioned") or check.get("not_run") for check in checks)
+
+    @property
+    def way(self):
+        """How this study goes about its question (ways.py). Hypotheses are tested where nothing else was decided."""
+        named = self.strategy.get("way") or (self.config.way if self.config.way != "auto" else "")
+        return WAYS[named] if named in WAYS else WAYS["test" if self.building else "read"]
+
+    @property
+    def purpose(self):
+        """What the engineers run code for, in the middle of a sentence."""
+        way = WAYS.get(self.config.way)
+        return "test hypotheses drawn from the findings" if way is None or way.id == "test" else f"answer the question this way: {way.title.lower()}"
 
     @property
     def wants_figures(self):
@@ -839,7 +900,8 @@ class Engine(PaperWriter):
             ways = []
             reason = self.restart_reason(method)
             if not reason:
-                # Done with the plan; check it against the goal and follow up on what is missing.
+                # Done with the plan; think about what was found, check it against the goal, and follow up on what is missing.
+                await self.mind.after_reading()
                 follow_up = await self.gap_review()
                 if not follow_up:
                     return
@@ -906,7 +968,8 @@ class Engine(PaperWriter):
         self.gap_rounds += 1
         try:
             response = await self.bounded_chat("gap-reviewer", [{"role": "system", "content": GAP_REVIEW.replace("{workers}", str(self.config.workers))},
-                {"role": "user", "content": f"{study_text(self.study)}\nResearch time left: {self.remaining():.0f}s\n"
+                {"role": "user", "content": f"{study_text(self.study)}\n" + (f"{wondering}\nFollow up those that reading can answer, like the key questions.\n" if (wondering := self.mind.open_text(settle=("read",))) else "")
+                 + f"Research time left: {self.remaining():.0f}s\n"
                  f"Findings: {json.dumps(self.evidence_view(self.context_chars, notes=80, excerpt=150))}"}], structured=True)
             data = extract_json(response)
         except Exception as e:
@@ -969,8 +1032,9 @@ class Engine(PaperWriter):
         own = [h["id"] for h in report.get("hypotheses") or [] if h.get("idea") == idea["id"]]
         results = {r["hypothesis"]: r for r in report.get("results") or [] if r["hypothesis"] in own}
         if own:
-            decided = any(r["verdict"] in ("supported", "refuted") for r in results.values())
-            outcome = "; ".join(f"{hid} {results[hid]['verdict']}: {str(results[hid].get('summary'))[:200]}" if hid in results else f"{hid} was not tested" for hid in own)
+            decided = any(r["verdict"] in SETTLED for r in results.values())
+            shown = {h["id"]: h for h in report["hypotheses"]}
+            outcome = "; ".join(f"{hid} {word(shown[hid], results[hid]['verdict'])}: {str(results[hid].get('summary'))[:200]}" if hid in results else f"{hid} was not tested" for hid in own)
         else:
             new = len(self.store.state["notes"]) - self.notes_at_start
             decided, outcome = new > 0, f"{plural(new, 'new finding')}, no experiment"
@@ -1056,6 +1120,18 @@ class Engine(PaperWriter):
         if new:
             self.journal.event("memory", "stored", f"Stored {stored} of {len(new)} new findings in long-term memory")
 
+    async def remember_answer(self):
+        """Keep what the lab concluded, so that a later study of something like it begins where this one ended."""
+        answer = self.mind.state["answer"]
+        if not self.memory.enabled or answer.get("moment") != mind.ANSWER:
+            return
+        try:
+            await asyncio.wait_for(self.memory.remember(f"Conclusion on '{self.config.topic[:200]}' ({answer['sure']}): {answer['text']}" + (f" Because: {answer['because']}" if answer.get("because") else "")
+                                                        + (f" It would change if: {answer['would_change']}" if answer.get("would_change") else ""), "conclusion",
+                                                        topic=self.config.topic[:200], run=self.config.run_dir.name), timeout=30)
+        except Exception as error:
+            self.journal.event("memory", "error", f"Could not store the conclusion: {type(error).__name__}: {str(error)[:200]}")
+
     def saved_build(self):
         """The last build's report as it was saved, or None."""
         report = refine.read_json(self.config.run_dir / "build.json", None)
@@ -1076,7 +1152,7 @@ class Engine(PaperWriter):
                 self.build_phase.tools.hypotheses[:] = [h for h in saved if isinstance(h, dict) and h.get("id") and h.get("statement")] if isinstance(saved, list) else []
                 self.build_report = self.build_phase.report(None)
         self.journal.event("coordinator", "phase", f"Writing the paper again from {plural(len(self.store.state['notes']), 'saved finding')}"
-                           + (f" and the results of {len(self.build_report['results'])} of {len(self.build_report['hypotheses'])} hypotheses" if self.build_report else "")
+                           + (f" and the results of {len(self.build_report['results'])} of {len(self.build_report['hypotheses'])} {called(self.build_report['hypotheses'], 2)}" if self.build_report else "")
                            + (f"; the earlier paper is kept in {Path(kept[0]).name}" if kept else ""))
 
     async def build(self):
@@ -1149,6 +1225,8 @@ class Engine(PaperWriter):
         status = asyncio.create_task(self.status_loop())
         try:
             self.start_iteration()
+            if not self.config.write_only:
+                await self.counsel.open()
             if self.config.look_ahead:
                 self.journal.event("coordinator", "phase", "Starting with what is worth doing next; the study so far stays as it is")
                 generated = None
@@ -1178,8 +1256,12 @@ class Engine(PaperWriter):
         elif self.remaining() > 0:
             self.enter("research")
             self.write_status()
+            await self.mind.before_plan()
             assignments = await self.plan()
             await self.research(assignments)
+            # Where the time for reading ran out, what was found is thought about in the time for building.
+            self.phase_deadline = max(self.phase_deadline, self.build_deadline)
+            await self.mind.after_reading()
         else:
             self.journal.event("coordinator", "phase", "Research time is zero: building on the saved evidence")
         await self.remember_findings()
@@ -1189,6 +1271,8 @@ class Engine(PaperWriter):
             # The idea needed no experiment. Those of the iterations before stay part of the study, and of its paper.
             self.build_report = self.saved_build()
         ideas.interrupted(self.config.run_dir, keep=(self.idea or {}).get("id"))
+        if not self.config.write_only and await self.mind.before_paper():
+            await self.remember_answer()
         self.enter("writing")
         return await self.synthesize()
 

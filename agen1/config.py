@@ -6,6 +6,7 @@ import math
 import re
 
 from .ideas import MODES
+from .ways import WAYS
 
 
 DURATION = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(%|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)\s*$", re.I)
@@ -55,6 +56,29 @@ def parse_share(text, total_seconds):
             raise ValueError("--research-time percentage must be at most 100%")
         return total_seconds * value / 100
     return value * {"s": 1, "m": 60, "h": 3600}[unit[0]]
+
+
+# One adviser: a model, the server that serves it unless it is the study's own, and the environment variable with its key.
+ADVISOR = re.compile(r"^(?P<model>[^\s,]+?)(?:@(?P<url>https?://[^\s#@]+))?(?:#(?P<key>[A-Za-z_][A-Za-z0-9_]*))?$")
+# An address without its http, which would pass for part of a name: some names have an @ of their own.
+ADDRESS = re.compile(r"@(?:localhost|[\w.-]+\.(?:\d{1,3}|[a-z]{2,}))(?=[:/]|$)", re.I)
+MOST_ADVISORS = 5
+
+
+def parse_advisors(text):
+    """The other models to ask, as [{"model", "url", "key"}]: "auto" and "none" are returned as they are."""
+    text = str(text or "none").strip()
+    if text.lower() in ("auto", "none"):
+        return text.lower()
+    found = []
+    for item in filter(None, (part.strip() for part in text.split(","))):
+        match = ADVISOR.match(item)
+        if not match or match["key"] and not match["url"] or ADDRESS.search(match["model"]):
+            raise ValueError(f"advisors: {item!r} is not MODEL, MODEL@URL, or MODEL@URL#NAME_OF_THE_VARIABLE_WITH_ITS_KEY, such as qwen3:8b or gpt-5@https://api.openai.com/v1#OPENAI_API_KEY")
+        found.append({"model": match["model"], "url": (match["url"] or "").rstrip("/"), "key": match["key"] or ""})
+    if not found or len(found) > MOST_ADVISORS:
+        raise ValueError(f"advisors: name 1 to {MOST_ADVISORS} models, or say auto or none")
+    return found
 
 
 @dataclass
@@ -111,12 +135,20 @@ class Config:
     decide: bool = False
     # Build whatever agen1 would decide (--build).
     must_build: bool = False
+    # How the study goes about its question (ways.py): auto lets agen1 choose, and change its mind; or one of WAYS.
+    way: str = "auto"
+    # The lab thinks between its phases (mind.py): what is really asked, what it believes and how sure it is, and what it
+    # still has to find out. The CLI turns it on.
+    think: bool = False
+    # Other models it asks (counsel.py): auto finds some on the model server, none asks nobody, or a list (parse_advisors).
+    # The CLI makes it auto.
+    advisors: str = "none"
     # Share of the session for research; the rest, minus the writing reserve, is for building.
     # "auto" lets the study plan set it, and is 40% until then.
     research_time: str = "40%"
     hypotheses: list[str] = field(default_factory=list)
     max_hypotheses: int = 3
-    # Rounds of follow-up hypotheses, up to two each, that explain the first results while build time is left.
+    # Rounds of follow-ups, up to two aims each, that explain the first results while build time is left.
     follow_ups: int = 3
     # Longest single builder shell command; background processes have no limit.
     command_timeout: float = 900
@@ -184,6 +216,19 @@ class Config:
             raise ValueError("--full-access requires --allow-shell or the build phase")
         if self.must_build and not self.build:
             raise ValueError("Choose either --build or --research-only")
+        if self.way != "auto" and self.way not in WAYS:
+            raise ValueError(f"way must be auto, {', '.join(list(WAYS)[:-1])}, or {list(WAYS)[-1]}")
+        if self.way != "auto" and WAYS[self.way].code and not self.build:
+            raise ValueError(f"--way {self.way} runs code, so it does not go with --research-only")
+        if self.way == "read" and self.must_build:
+            raise ValueError("--way read runs no code, so it does not go with --build")
+        if self.hypotheses and self.way not in ("auto", "test"):
+            raise ValueError(f"--hypothesis gives hypotheses to test, so it does not go with --way {self.way}")
+        from .sandbox import SECRET
+        for adviser in parse_advisors(self.advisors) if self.advisors.strip().lower() not in ("auto", "none", "") else ():
+            # Only a variable that looks like a key is kept from the commands that engineers run.
+            if adviser["key"] and not SECRET.search(adviser["key"]):
+                raise ValueError(f"advisors: name the variable with the key so that it is kept from the engineers' commands, such as {adviser['key'].upper()}_API_KEY")
         self.research_seconds()
         for name in ("command_timeout", "bench_interval"):
             value = getattr(self, name)

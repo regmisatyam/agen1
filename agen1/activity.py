@@ -20,12 +20,15 @@ HEAD = re.compile(rb'^\{"time": "([^"]*)", "agent": "([^"]*)", "kind": "([^"]*)"
 NUMBERED = re.compile(r"^(researcher|engineer|scout)-\d+$")
 NAMED = re.compile(r"\b(?:researcher|engineer|scout)-\d+\b")
 PHASES = ("plan", "research", "build", "paper", "ideas")
+# What the mind does at each of its moments (mind.py), and in which phase that is.
+MOMENTS = {"before the plan": ("plan", "Think the question through, and choose how to work"), "after the reading": ("research", "Compare what was read with what it thought"),
+           "after the results": ("build", "Ask what the results mean"), "before the paper": ("paper", "Give its answer, and look for the strongest objection")}
 # What agents without a task of their own do, and when. They work in turns between the others' tasks.
 ROLES = {"planner": ("plan", "Plan the study"), "direct": ("research", "Search and read by rule, without agents"), "extractor": ("research", "Read what the researchers left unread"), "gap-reviewer": ("research", "Check what is still missing"),
-         "scientist": ("build", "Form the hypotheses"), "skeptic": ("build", "Question the designs and results"), "lead": ("build", "Plan the engineers' tasks"),
+         "scientist": ("build", "Decide what to find out by experiment"), "skeptic": ("build", "Question the designs and results"), "lead": ("build", "Plan the engineers' tasks"),
          "benchmarks": ("build", "Run the benchmarks"), "code-reviewer": ("build", "Review the code"), "reproduction": ("build", "Repeat the benchmarks in a clean copy"),
          "editor": ("paper", "Outline the paper"), "writer": ("paper", "Write the paper"), "fact-checker": ("paper", "Check the paper's claims"),
-         "self-review": ("ideas", "Look back at this session"), "autopilot": ("ideas", "Decide what comes next"),
+         "mind": ("", "Think"), "self-review": ("ideas", "Look back at this session"), "autopilot": ("ideas", "Decide what comes next"),
          "engine": ("", "Settings, timing, and interventions")}
 # How a researcher's or engineer's end reads when it failed; newer logs say so themselves.
 FAILED = re.compile(r"^(Repeated|Eight actions|No findings saved|No new evidence within|Error recovery limit|\d+ (failed steps|replies) in a row)")
@@ -73,6 +76,8 @@ def outcome(tool, result):
         if tool == "run_benchmarks":
             return one_line("; ".join(f"{r.get('name')}: {r.get('status')}" + (f" {r['value']:.4g}" if isinstance(r.get("value"), (int, float)) else "") for r in items)) or "no benchmarks", not broken(items)
         return f"{len(items)} found" + (": " + one_line("; ".join(str(r.get("title")) for r in items), 220) if items else ""), True
+    if isinstance(result.get("answers"), list):
+        return one_line("; ".join(f"{a.get('by')}: {a.get('answer')}" for a in result["answers"] if isinstance(a, dict))), True
     if "saved" in result:
         return ("saved" if result["saved"] else "already known"), True
     if result.get("written"):
@@ -107,8 +112,8 @@ class Activity:
         # The job each agent is on; the engineer at work; the job after which roles begin a new one.
         self.open, self.engineer, self.barrier = {}, None, 0
         self.phase, self.round, self.assigned = "plan", 0, []
-        # Where the newest request to the model, and its reply, are, by agent.
-        self.asked, self.replied = {}, {}
+        # Where the newest request to the model, and its reply, are, by agent; the step for each other model that is being asked.
+        self.asked, self.replied, self.asking = {}, {}, {}
         self.seen = 0
 
     # --- Reading ---------------------------------------------------------------------------
@@ -194,7 +199,8 @@ class Activity:
         job.update(status=status, end=when, thinking=None)
         if text is not None:
             job["text"] = one_line(text, 1200)
-        for step in job["steps"][-1:]:
+        # Of an agent's steps only the last can be running, but the mind asks several models at once.
+        for step in job["steps"][-20:]:
             if step["state"] == "running":
                 step["state"] = "stopped"
         if self.open.get(job["agent"]) is job:
@@ -268,6 +274,12 @@ class Activity:
         if agent == "lead" and kind in ("task", "report"):
             self.engineering(kind, data, when, where)
             return
+        if agent.startswith("counsel-"):
+            self.other_model(agent, kind, text, data, when, where)
+            return
+        if agent == "mind" and kind in ("thinking", "moment"):
+            self.thought(kind, text, data, when, where)
+            return
         if agent in ("builder", "benchmarks") and self.engineer is not None:
             # Results, figures, and benchmark runs are the work of the engineer who has the task. A run they asked for is their own step already.
             if agent == "benchmarks" and self.engineer.get("running", {}).get("tool") == "run_benchmarks":
@@ -327,6 +339,31 @@ class Activity:
             if kind == "plan" and isinstance(data.get("assignments"), list):
                 self.assigned = [str(a) for a in data["assignments"]]
 
+    def thought(self, kind, text, data, when, where):
+        """One of the mind's moments begins or ends: a job of its own, with a time of its own."""
+        job = self.open.get("mind")
+        if kind == "thinking":
+            if job:
+                self.close(job, job["steps"][-1]["time"] if job["steps"] else when, "stopped")
+            self.begin("mind", *MOMENTS.get(data.get("moment"), ("", text)), when)
+        elif job:
+            thought = data.get("thought") if isinstance(data.get("thought"), dict) else {}
+            answer = thought.get("answer") if isinstance(thought.get("answer"), dict) else {}
+            self.step(job, "note", text, when, where, "ok" if thought else "failed", event=kind)
+            self.close(job, when, "done" if thought else "failed", f"{answer.get('text')} ({answer.get('sure')})" if answer else text)
+
+    def other_model(self, agent, kind, text, data, when, where):
+        """Another model is asked for the mind: a step of its thought. What an engineer asks is a tool call of theirs already."""
+        if kind == "asked":
+            if data.get("by") == "mind" and (job := self.open.get("mind")):
+                self.asking[agent] = job, self.step(job, "work", text, when, where, "running")
+        elif agent in self.asking and kind in ("answered", "error"):
+            job, step = self.asking.pop(agent)
+            step.update(state="ok" if kind == "answered" else "failed", outcome=one_line(text), result=where, seconds=max(0, when - step["time"]))
+            step.update({name: places[agent][1] for name, places in (("asked", self.asked), ("reply", self.replied)) if agent in places and (name == "asked" or kind == "answered")})
+            job["failed_steps"] += kind == "error"
+            self.touch(job)
+
     def finish_step(self, job, result, when, where):
         step = job.pop("running", None)
         if step is None or step["state"] != "running":
@@ -343,7 +380,7 @@ class Activity:
             self.close(job, job["steps"][-1]["time"] if job["steps"] else job["start"], "stopped")
         self.sessions.append({"n": len(self.sessions) + 1, "start": when, "end": None, "started": False, **more})
         self.phase, self.round, self.assigned, self.engineer, self.barrier = "plan", 0, [], None, len(self.jobs)
-        self.asked, self.replied = {}, {}
+        self.asked, self.replied, self.asking = {}, {}, {}
         self.version += 1
 
     def coordinate(self, kind, text, data, when):
@@ -401,7 +438,7 @@ class Activity:
         """A job as the page gets it. An agent that works in turns (a plan here, a review there) is at work only while the
         model thinks for it or one of its steps runs, and its time is what those took."""
         shown = {**{k: v for k, v in job.items() if k != "running"}, "count": len(job["steps"]), "last": self.latest(job)}
-        if not NUMBERED.match(job["agent"]):
+        if not NUMBERED.match(job["agent"]) and job["agent"] != "mind":
             shown["worked"] = sum(step.get("seconds") or 0 for step in job["steps"])
             if job["status"] == "running" and not job["thinking"] and job["steps"] and job["steps"][-1]["state"] != "running":
                 shown.update(status=self.came_out(job), end=job["steps"][-1]["time"])

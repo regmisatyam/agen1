@@ -41,6 +41,26 @@ class InteractiveTests(unittest.TestCase):
         self.assertEqual(duration(90), '1m 30s')
         self.assertEqual(duration(150120), '1d 17h 42m')
 
+    def test_how_it_works_and_whom_it_asks(self):
+        session, out = self.session()
+        said = lambda line: (out.seek(0), out.truncate(), session.handle(line), out.getvalue())[-1]
+        self.assertIn('agen1 chooses what suits the question', said('/way'))
+        self.assertIn('Nothing is run', said('/way'))
+        self.assertIn('explore, then test, for the studies of this session', said('/way explore'))
+        self.assertIn('explore, then test', session.plan_line())
+        self.assertIn('way must be one of auto, read, measure', said('/way sing'))
+        self.assertEqual(session.options['way'], 'explore')
+        self.assertIn('big, far@https://far.example/v1#FAR_API_KEY', said('/advisors big far@https://far.example/v1#FAR_API_KEY'))
+        self.assertIn('advisors:', said('/advisors big@api.example.com/v1'))
+        self.assertIn('nobody else is asked', said('/advisors none'))
+        said('/think off')
+        # The way belongs to the questions of this session; the other two are how you like to work.
+        self.assertEqual(json.loads(self.settings.read_text()), {'advisors': 'none', 'think': False})
+        config = cli.run_config({**session.options, 'topic': 'x', 'run_dir': self.root / 'run'})
+        self.assertEqual((config.way, config.advisors, config.think), ('explore', 'none', False))
+        later, _ = self.session()
+        self.assertEqual((later.options['way'], later.options['advisors'], later.options['think']), ('auto', 'none', False))
+
     def test_settings_are_saved_but_command_line_options_and_demo_are_not(self):
         session, out = self.session('--workers', '5')
         for line in ('/time 2h', '/research 25%', '/reasoning off', '/build off', '/model llm1',

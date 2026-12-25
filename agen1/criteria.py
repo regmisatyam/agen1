@@ -10,6 +10,7 @@ in the open: the hypothesis gets a new revision, needs a fresh result, and the p
 import re
 
 from .benchmarks import as_number, number
+from .ways import a_kind, is_open
 
 
 LESS = re.compile(r"\b(lower|less|fewer|smaller|shorter|slower|worse|below|under|at most|reduc\w+|decreas\w+|drop\w*|fall\w*|poor(?:ly)?|weak(?:ly|er)?|"
@@ -28,7 +29,9 @@ def sound(goal, target, if_true, if_false):
 
 
 def problem(h):
-    """What is wrong with a hypothesis's criterion, or ""."""
+    """What is wrong with a hypothesis's criterion, or "". A measurement has none, so nothing can be wrong with it."""
+    if is_open(h):
+        return ""
     if_true, if_false, goal, target = h.get("if_true"), h.get("if_false"), h.get("goal", "max"), h.get("target")
     sign = "at least" if goal != "min" else "at most"
     if number(if_true) and number(if_false):
@@ -64,7 +67,7 @@ def suspicious(h):
     """A statement that claims less of something while its criterion asks for more, or the reverse.
     Only a reason to ask: "reduces error" may well be measured as a reduction to maximize."""
     less, more = bool(LESS.search(h["statement"])), bool(MORE.search(h["statement"]))
-    if less == more:
+    if less == more or is_open(h):
         return ""
     if less and h.get("goal") == "max" or more and h.get("goal") == "min":
         return (f"{h['id']}: the statement speaks of {'less' if less else 'more'}, but the goal is to {'maximize' if h['goal'] == 'max' else 'minimize'} "
@@ -76,6 +79,10 @@ def surprise(h, value):
     """What is remarkable about a measured value, given what was expected, or "". In the December 18 run a
     gap expected to be 2 if the statement is true and 0.3 if it is false came out at -0.85: not a missed
     target but the opposite effect, and nobody asked why."""
+    if is_open(h):
+        low, high = h.get("expected") or (None, None)
+        outside = all(map(number, (value, low, high))) and not low <= value <= high
+        return f"{h.get('metric')} = {value:.4g} lies outside what was expected before it was measured: {low:g} to {high:g}" if outside else ""
     if_true, if_false = h.get("if_true"), h.get("if_false")
     if not all(map(number, (value, if_true, if_false))) or if_true == if_false:
         return ""
@@ -98,6 +105,8 @@ def amendment(h, goal, target, if_true, if_false, reason):
     """The hypothesis as the next revision with a corrected goal and target. Only two mistakes may be
     corrected: a missing target, and a goal that points away from what the statement predicts.
     Everything else would let a missed target be moved, so it raises ValueError."""
+    if is_open(h):
+        raise ValueError(f"{h['id']} is {a_kind(h)}: it has no criterion to correct")
     target, if_true, if_false = map(as_number, (target, if_true, if_false))
     if not all(map(number, (target, if_true, if_false))):
         raise ValueError("target, if_true, and if_false must be numbers: the values of the metric you expect if the statement is true and if it is false")

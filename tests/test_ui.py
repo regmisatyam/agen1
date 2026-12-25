@@ -261,10 +261,32 @@ class LookingTests(LabFolder):
         self.assertEqual((first['verdict'], first['met'], first['problems'], first['doubts'], second['verdict']), ('supported', False, ['one seed'], [{'severity': 'major', 'problem': 'No warm-up'}], 'untested'))
         self.assertEqual((results['goal'], results['questions'], len(results['checks'])), ('Find out', ['How fast?'], 3))
         self.assertIn('1 of 2 benchmarks came out the same', results['checks'][0])
+        self.assertEqual((results['called'], first['word'], first['kind']), ('hypotheses', 'supported', 'hypothesis'))
         # A run that has nothing yet has empty results, and damaged files are passed over.
         for path in directory.glob('*.json'):
             path.write_text('{')
         self.assertEqual({k: v for k, v in self.lab.results('one').items() if v}, {})
+
+    def test_each_kind_of_aim_has_its_verdict_in_its_own_words(self):
+        self.make('one', hypotheses={'hypotheses': [{'id': 'M1', 'kind': 'measurement', 'statement': 'Time per query', 'metric': 'ms', 'goal': 'max'}, {'id': 'R2', 'kind': 'requirement', 'statement': 'It works', 'goal': 'max', 'target': 1}]},
+                  results=[{'hypothesis': 'M1', 'verdict': 'answered', 'summary': '3 ms'}, {'hypothesis': 'R2', 'verdict': 'refuted', 'summary': 'It fails'}])
+        results = self.lab.results('one')
+        self.assertEqual((results['called'], [(h['word'], h['kind'], h.get('goal')) for h in results['hypotheses']]), ('aims', [('answered', 'measurement', None), ('not met', 'requirement', 'max')]))
+
+    def test_what_the_lab_thinks_is_on_the_page(self):
+        answer = {'text': 'The index wins', 'sure': 'fairly sure', 'because': 'M1', 'moment': 'after the results'}
+        self.make('one', mind={'asked': 'Whether it is worth it', 'answer': answer, 'way': {'id': 'measure', 'why': 'It asks how much', 'weighed': [{'way': 'test', 'against': 'No claim'}]},
+                               'questions': [{'id': 'W1', 'question': 'How long is the list?', 'settle': 'read', 'status': 'open'}], 'moments': [{'moment': 'before the plan', 'views': [{'by': 'large', 'answer': 'Yes'}]}]},
+                  plan={'goal': 'x', 'strategy': {'way': 'measure', 'way_reason': 'It asks how much'}})
+        self.make('two')
+        self.make('three', mind={'way': {'id': 'measure', 'why': 'It asks how much'}}, plan={'goal': 'x', 'strategy': {'way': 'read', 'code_reason': 'It needs a telescope'}})
+        self.assertEqual(self.lab.run('one')['belief'], {'text': 'The index wins', 'sure': 'fairly sure', 'moment': 'after the results'})
+        thoughts = self.lab.thoughts('one')
+        self.assertEqual((thoughts['way']['title'], thoughts['way']['why'], thoughts['way']['weighed'][0]['way'], thoughts['titles']['test']), ('Measure and compare', 'It asks how much', 'test', 'Test hypotheses'))
+        self.assertEqual((thoughts['questions'][0]['question'], thoughts['moments'][0]['views'][0]['by']), ('How long is the list?', 'large'))
+        # The plan had the last word on what can be run.
+        self.assertEqual([self.lab.thoughts('three')['way'][k] for k in ('id', 'why')], ['read', 'It needs a telescope'])
+        self.assertEqual((self.lab.run('two')['belief'], self.lab.thoughts('two')['way'], self.lab.thoughts('two')['moments']), (None, None, []))
 
     def test_every_iterations_paper_can_be_read(self):
         directory = self.make('one')
@@ -317,9 +339,25 @@ class DoingTests(LabFolder):
         self.assertEqual([(r['name'], r['topic'], r['state']) for r in self.lab.runs()['runs']], [(name, '--help me: is it fast?', 'working')])
         self.assertEqual((self.lab.run(name)['state'], self.lab.run(name)['starting']), ('working', True))
 
+    def test_a_study_goes_the_way_you_choose_and_asks_whom_you_name(self):
+        self.lab.start({'question': 'x', 'way': 'measure', 'advisors': 'big,far@https://far.example/v1#FAR_API_KEY', 'think': False})
+        options = self.options()
+        self.assertEqual((options.way, options.advisors, options.think), ('measure', 'big,far@https://far.example/v1#FAR_API_KEY', False))
+        self.ended()
+        # The way was for that question; whom to ask and whether to stop and think is kept.
+        self.lab.start({'question': 'y'})
+        options = self.options()
+        self.assertEqual((options.way, options.advisors, options.think), ('auto', 'big,far@https://far.example/v1#FAR_API_KEY', False))
+        settings = self.lab.settings()
+        self.assertEqual((settings['way'], settings['think'], [way['id'] for way in settings['ways']][:2]), ('auto', False, ['read', 'measure']))
+        self.assertTrue(all(way['title'] and way['brief'] for way in settings['ways']))
+
     def test_what_cannot_start_leaves_nothing_behind_and_says_why(self):
         for values, words in (({'question': ' '}, 'question first'), ({'question': 'x', 'hours': 0}, 'hours'), ({'question': 'x', 'hours': 'soon'}, 'float'), ({'question': 'x', 'autopilot': 'perhaps'}, 'autopilot'),
-                              ({'question': 'x', 'build': 'maybe'}, 'build is'), ({'question': 'x', 'files': 'nowhere.pdf'}, 'There is no file')):
+                              ({'question': 'x', 'build': 'maybe'}, 'build is'), ({'question': 'x', 'files': 'nowhere.pdf'}, 'There is no file'),
+                              ({'question': 'x', 'way': 'sing'}, 'way must be auto'), ({'question': 'x', 'way': 'measure', 'build': 'never'}, 'runs code, and you chose that this study runs none'),
+                              ({'question': 'x', 'way': 'read', 'build': 'always'}, 'runs no code, and you chose'), ({'question': 'x', 'way': 'derive', 'hypotheses': 'It is'}, 'Hypotheses are for "Test hypotheses"'),
+                              ({'question': 'x', 'advisors': 'two words'}, 'advisors'), ({'question': 'x', 'advisors': 'a@https://far.example/v1#MINE'}, 'MINE_API_KEY')):
             with self.assertRaisesRegex(ValueError, words, msg=values):
                 self.lab.start(values)
         self.check.return_value = False
@@ -458,11 +496,11 @@ class WholeRunTests(LabFolder):
         self.assertEqual((process.returncode, view['state'], view.get('error')), (0, 'finished', None), (self.folder / name / ui.CONSOLE).read_text())
         self.assertEqual((states[0], set(states) <= {'starting', 'working', 'finished'}), ('starting', True))
         self.assertEqual([p['iteration'] for p in view['papers']], [2, 1])
-        self.assertEqual([(i['id'], i['status'], i['by']) for i in view['ideas']], [('I1', 'done', 'scout')])
+        self.assertEqual([(i['id'], i['status']) for i in view['ideas'] if i['by'] == 'scout'], [('I1', 'done')])
         self.assertIn('nothing else is worth the time', view['next']['end'])
         self.assertLessEqual({'planner', 'researcher-1', 'scientist', 'lead', 'engineer-1', 'benchmarks', 'reproduction', 'writer', 'scout-1'}, {j['agent'] for j in view['activity']['jobs']})
         self.assertEqual([j for j in view['activity']['jobs'] if j['status'] == 'running'], [])
-        self.assertEqual({h['id']: h['verdict'] for h in self.lab.results(name)['hypotheses']}, {'H1': 'supported', 'H2': 'supported'})
+        self.assertEqual({h['id']: h['verdict'] for h in self.lab.results(name)['hypotheses']}, {'M1': 'answered', 'H2': 'supported'})
         # "Do it now" on an idea of your own: one more iteration, with the results before it left as they are.
         idea = self.lab.add_idea(name, {'text': 'Measure lists of four strings'})
         with patch.dict(os.environ, {'PYTHONPATH': repo}):
@@ -472,7 +510,7 @@ class WholeRunTests(LabFolder):
         self.assertEqual([(i['id'], i['status'], i['by']) for i in view['ideas'] if i['id'] == idea['id']], [(idea['id'], 'done', 'you')])
         self.assertEqual(([p['iteration'] for p in view['papers']], [s.get('iteration') for s in view['activity']['sessions']]), ([3, 2, 1], [None, 2, 3]))
         results = self.lab.results(name)
-        self.assertEqual({h['id']: h['verdict'] for h in results['hypotheses']}, {'H1': 'supported', 'H2': 'supported', 'H3': 'supported'})
+        self.assertEqual({h['id']: h['verdict'] for h in results['hypotheses']}, {'M1': 'answered', 'H2': 'supported', 'H3': 'supported'})
         self.assertEqual(json.loads((self.folder / name / 'preregistration.json').read_text())['deviations'], [])
 
 

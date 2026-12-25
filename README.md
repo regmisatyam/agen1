@@ -4,7 +4,7 @@ An autonomous research agent with mixture of expert for your research problem. G
 
 1. **Plan** the study from your question: the main goal, the key questions, success criteria, whether answering it needs code at all, how to split the time, whether figures would help, and what the paper should contain.
 2. **Research** the literature with parallel agents (arXiv, Semantic Scholar, OpenAlex, Brave, full-text PDFs, and the web in [agen1's own browser](#agen1s-own-browser)), saving source-linked findings, then follow up on the questions still unanswered.
-3. **Hypothesize**: turn those findings into testable, computational hypotheses.
+3. **Choose how to find out**: measure, test hypotheses, explore, build something, derive it, repeat a published result, or only read, whichever suits the question. It questions itself on the way, asks other models, and changes its way when the findings call for that. See [How it thinks](#how-it-thinks).
 4. **Build and run** (when the question needs it): engineer agents with a real terminal write benchmarks first, then the system, run experiments with baselines, seeds, and significance tests, and draw figures suited to the data. You can check the benchmarks at any time while it works.
 5. **Write and fact-check** an IEEE-style paper with figures, tables, and numbered references, checking every cited claim against its source.
 6. **Refine**: `/refine` starts a new iteration where the paper fell short, and `/feedback` corrects the agents when they get something wrong.
@@ -18,7 +18,7 @@ It runs against any OpenAI-compatible model server (vLLM, Ollama, LM Studio), ke
 
 ```
  session (--hours / --seconds)
- ├─ research ─────────────┤├─ build: hypotheses → benchmarks → code → experiments ─┤├─ write ─┤
+ ├─ research ─────────────┤├─ build: its aims → benchmarks → code → experiments ───┤├─ write ─┤
  │  --research-time (auto) ││  the rest of the session                               ││ ≤ 5 min │
  │  unused time rolls over ─┘│  benchmarks re-run every --bench-interval              ││  paper  │
 ```
@@ -85,6 +85,8 @@ Typing a question starts the run in the same terminal; `Ctrl+C` stops it and wri
 | `/reasoning on\|off` | Model thinking before answers |
 | `/url <base-url>` · `/model [id]` | Model server; `/model` alone lists what it serves |
 | `/add <path…>` · `/proposal <path…>` · `/files [clear]` | Supporting files and scope-setting proposals |
+| `/way [name\|auto]` | [How it works](#how-it-thinks) on this session's questions; alone, it lists the ways. auto: agen1 chooses |
+| `/think on\|off` · `/advisors auto\|none\|<models>` | Whether it stops to question itself, and which other models it asks |
 | `/hypothesis [text\|clear]` | Your own hypotheses instead of the model's |
 | `/workers n` · `/memory auto\|local\|cloud\|off` | Researchers and long-term memory |
 | `/access full\|restricted` | Full (default): research agents also get a shell, and file tools reach what the sandbox allows |
@@ -111,13 +113,54 @@ It prints an address and opens it. The page needs nothing to be installed and lo
 | Tab | What it shows |
 | --- | --- |
 | **Work** | What each agent is doing now, and phase by phase what each one did: the planner, every researcher, every engineer with its task and how it ended, the reviewers, the writer. Open an agent for its steps as they happen, and a step for its command or call, the output, what the model was shown, and what it answered. Filter by engineers, researchers, or problems, or search |
+| **Thinking** | What it thinks the answer is and how sure it is, how that changed, why it works the way it does, the questions it asks itself, and what other models said |
 | **Ideas** | What the run could do next and the ways it found around failures, each with its reason, plan, and sources. Choose, add, or drop one, and see what the lab has learned about how to work |
-| **Results** | Each hypothesis with its target, measurement, verdict, and what speaks against it; benchmarks, figures, tables, and checks |
+| **Results** | Each hypothesis or other aim with its target, measurement, verdict, and what speaks against it; benchmarks, figures, tables, and checks |
 | **Paper** | The paper of every iteration |
 
 You can also start a study there, write to the agents while they work, stop a run (it writes its paper from what it has; a second time stops it at once), continue it, and change its autopilot.
 
 Only your computer can open the page, and only with the key in the address it printed. The browser remembers the key, so next time `http://127.0.0.1:8321` is enough. `--port` or `AGEN1_UI_PORT` changes the port. `Ctrl+C` closes the page; runs go on.
+
+## How it thinks
+
+Not every question needs a hypothesis. "How much faster is it?" wants a number, "What controls it?" a look around first, and "Design a format that..." something that works. agen1 chooses the way that suits the question:
+
+| Way | It suits a question such as | What it sets out to do | Verdicts |
+| --- | --- | --- | --- |
+| `read` | What is known about it? What happened? | Nothing is run: a paper from published evidence | |
+| `measure` | How much, how fast, which is best? | Measurements (M1, ...), without a target or a guess to defend | answered |
+| `test` | Is it so, and why? | Hypotheses (H1, ...), each with a target it can miss | supported, refuted |
+| `explore` | What happens here? What controls it? | Explorations (E1, ...): a wide look first. What stands out becomes a hypothesis, tested on fresh data | explored |
+| `build` | Can you make something that ...? | Requirements (R1, ...) that the thing it builds has to meet, on cases not used while building | met, not met |
+| `derive` | What follows from it? What is the bound? | Derivations (D1, ...), checked by separate code and a search for counterexamples | holds, fails |
+| `replicate` | Does this published result hold? | Published results (P1, ...), repeated as described, then with one thing changed | reproduced, not reproduced |
+
+Everything may also end inconclusive, and one study can have aims of several kinds. `--way measure` (or `/way measure`) chooses for it.
+
+**It questions itself.** At four moments it stops and thinks, and each time writes down what it believes, how sure it is, and what would change its mind:
+
+1. **Before the plan:** what is really asked, what it takes for granted, which ways could work, and what it has to find out (questions W1, W2, ...).
+2. **After the reading:** which questions are answered, what surprised it, and whether another way would suit better now.
+3. **After the results:** what they mean, which explanations there are, and what to run next. This happens after each round of experiments.
+4. **Before the paper:** its answer, the strongest objection to it, and an honest reply, if there is one.
+
+The open questions go to the researchers, the engineers, and the scout. It may change its way at most twice, never when you chose it, and it goes from reading to measuring only while 15 minutes or more are left.
+
+**It asks other models.** At these moments it also asks up to three other models on your server, those of other families first (after the reading only when it has a question for them). Each answers alone and is not told what agen1 or the others think, because models that see an answer tend to agree with it. Then agen1 weighs their reasons. It does not count votes, and a disagreement that matters becomes a question to look up or measure. Before the paper, they look for what is wrong with its answer. Engineers and the scout can ask them too. When your server has fewer than two other models, agen1 also asks its own model once more, as a doubter that does not know what it said before.
+
+```bash
+agen1 run "..." --advisors none                          # ask nobody else
+agen1 run "..." --advisors qwen3:32b,mistral-small       # these two on your server
+export ANTHROPIC_API_KEY=...                             # or one on another server, with the variable that holds its key
+agen1 run "..." --advisors claude-opus-5-6@https://api.anthropic.com/v1#ANTHROPIC_API_KEY
+```
+
+- **Privacy.** By default only your own model server is asked. Models you name elsewhere get your question, what the run read and measured, and what it asks and concludes. The files you supply and the findings taken from them are not sent there, but a result or an answer that rests on them can tell something of what is in them.
+- **Cost and time.** Services that are paid for by use, and models that only such services offer, are asked only when you name them. Every token counts toward `--max-tokens`. On a server that holds one model in memory at a time, such as Ollama on a small computer, each question to another model means loading it, so `--advisors none` can be much faster there.
+- **What it thinks is not evidence.** Neither its beliefs nor what other models say is a source, and no recorded number may come from them. Researchers are told what it wants to know, not what it expects. Before the evidence is in, it may be "leaning" at most. It may call an answer "sure" only when every aim is decided, the checks found nothing against the results, and it has a reply to the strongest objection.
+
+Thinking takes at most a fifth of the session, and sessions under 10 minutes go without. When a thought fails, the work goes on without it. `--no-think` turns it off. The thoughts are in `mind.json`, on the page's Thinking tab, and in short in the paper's appendix.
 
 ## Autopilot
 
@@ -186,6 +229,7 @@ The planner reads your question and decides how to answer it. Its decisions, eac
 | Decision | How it shows | Your override |
 | --- | --- | --- |
 | **Whether to write code.** A question about what happened, what is known, or what something means gets a literature paper, and the whole session goes to research. A question whose answer has to be measured gets a build phase. The planner also estimates how long the experiment would take; one that cannot fit the session is made smaller or replaced by published evidence. After reading, the scientist may still find that no experiment here would help, and the time goes back to research. | `needs_code`, `code_reason` | `--build` or `--research-only` |
+| **How to go about it:** measure, test, explore, build, derive, or repeat a published result (see [How it thinks](#how-it-thinks)) | `way`, `way_reason` | `--way` |
 | **How to split the time**, when there is a build | `research_share` | `--research-time` |
 | **Whether figures would help** | `needs_figures`, `figures_reason` | `/feedback` |
 | **What the paper contains.** Sections are chosen for the study, then revised by an editor once the results are in. The editor may also leave out a figure that adds nothing, or chart numbers the sources report (only numbers found in those sources). An introduction, limitations, and an answer are always there, and method and results whenever experiments ran. | `paper` | `--proposal` with the outline you want |
@@ -230,7 +274,7 @@ The browser itself, not only the prompts, limits what agents can do in it:
 
 ## The build phase
 
-After research, a *scientist* proposes up to `--max-hypotheses` (default 3) testable hypotheses from the evidence, each with an experiment, baseline, metric, goal, target, and the values expected if it is true and if it is false. The engine checks that the target tells those two apart (see [Integrity of the experiments](#integrity-of-the-experiments)) and saves them to `hypotheses.json`. Then engineers work in `run_dir/project/` with these tools:
+After research, a *scientist* sets up what the study has to find out: up to `--max-hypotheses` (default 3) testable hypotheses, or measurements, requirements, and so on where the [way of working](#how-it-thinks) asks for them. Each has an experiment, a baseline, and a metric. A hypothesis also has a goal, a target, and the values expected if it is true and if it is false; a measurement and an exploration have none of these, only the range that would surprise nobody. What this README says of hypotheses holds for the other kinds of aims too, unless it says otherwise. The engine checks that the target tells those two apart (see [Integrity of the experiments](#integrity-of-the-experiments)) and saves them to `hypotheses.json`. Then engineers work in `run_dir/project/` with these tools:
 
 | Tool | What it does |
 | --- | --- |
@@ -238,12 +282,13 @@ After research, a *scientist* proposes up to `--max-hypotheses` (default 3) test
 | `start_process` / `wait` / `process_status` / `stop_process` | Long-running background jobs (training, servers), logged to `project/.agen1/logs/`. `wait` returns when a job ends or its log shows a pattern, so nobody polls it. |
 | `write_file` / `append_file` / `edit_file` / `read_file` / `list_files` | Atomic file writes, writing long files in parts, exact-snippet edits, chunked reads. |
 | `run_benchmarks` | Run `benchmarks.json` now and see the metrics. |
-| `record_result` | Record a hypothesis verdict (`supported`, `refuted`, `inconclusive`) with measured metrics: n, means, confidence intervals, p-values. The engine checks the numbers and the verdict (see [Integrity of the experiments](#integrity-of-the-experiments)). |
+| `record_result` | Record a verdict (`supported`, `refuted`, or `inconclusive` for a hypothesis; other aims have [words of their own](#how-it-thinks)) with measured metrics: n, means, confidence intervals, p-values. The engine checks the numbers and the verdict (see [Integrity of the experiments](#integrity-of-the-experiments)). |
 | `add_figure` / `add_table` | Put a finished plot (PNG, JPG, SVG) or results table (CSV, TSV, Markdown) in the paper, with a caption. Saved in `figures.json`; the latest version of each file is used when the paper is written. |
 | `search_papers` / `search_arxiv` / `search_web` / `fetch_page` / `download_paper` / `read_source` | Look things up: papers and their full text, library docs, sources found during research. |
 | `browse` / `click` / `type_text` / `scroll` / `go_back` | Use [agen1's own browser](#agen1s-own-browser) (when it is installed). |
 | `amend_criterion` | Correct a success criterion that cannot test its statement, in the open (see [Integrity of the experiments](#integrity-of-the-experiments)). |
 | `recall` | Search long-term memory (when mem0 is on). |
+| `ask` | Ask [other models](#how-it-thinks) for their opinion, when there are any: at most three times per task. An answer is never evidence, and no number may be taken from it. |
 
 The work is split between a **lead engineer**, which keeps a plan of the whole build, and **engineers**, one per step, each starting fresh with only that step's context and ending with a report the lead plans from (see [the agents](#the-agents-and-the-context-each-one-gets)).
 
@@ -321,6 +366,7 @@ An engineer that grades its own work can talk itself into a result. agen1 does n
 
 - **Pre-registration.** When the scientist saves the hypotheses, each one is frozen in `preregistration.json` with its metric, goal, target, baseline, and analysis plan, before any experiment runs (a revised hypothesis in a `/refine` iteration is registered afresh). Each benchmark's metric, goal, and target are frozen at its first measured value. A later change is a **deviation**: it is recorded and reported in the paper, and the benchmark is still judged by the registered goal and target, or by the new target when it is stricter. Lowering the target after a disappointing number changes nothing.
 - **Criteria that can fail, and for the right reason.** For each hypothesis the scientist states the metric's value expected if the statement is true and if it is false. The target must accept the first and reject the second. If it does not, the scientist is asked once to fix it; then the engine does, before anything is registered. In an old run without those values, an engineer who finds a criterion with no target, or with a goal pointing away from the statement ("lower" registered as "at least"), may correct it with `amend_criterion`. Earlier results stop counting, the experiment runs again, and the paper reports the change. Moving a target in the same direction is always refused.
+- **Aims without a target.** A measurement or an exploration cannot be "supported", because it claims nothing. A value outside the range the scientist expected is looked at more closely. What an exploration finds is only a guess, so it is stated as a hypothesis and tested on data that did not suggest it. Where the time was too short for that, `/refine` takes it up.
 - **Measured numbers only.** Every metric passed to `record_result` must match, to the precision it is given with (0.82 for 0.8234), a number the engine captured from a program: a benchmark run, a background-process log, or a data file under `project/results/`. Numbers anywhere else in the project do not count, and neither do numbers the engineers typed: files written with `write_file`, `append_file`, or `edit_file` (unless a program rewrote them since), and any decimal written out in a shell command or in code, so `echo 0.95 > results/acc.txt` or a hard-coded `print(0.95)` is refused (every command is logged in `project/.agen1/commands.jsonl`). A metric is read as a percentage of a measured fraction only when its name says so (`accuracy_pct`), and as arithmetic on the other metrics recorded with it only when its name says that (`gain`, `delta`, `ratio`, `speedup`, ...). Setup values such as `n` or `seeds` may also come from the code. Each recorded metric keeps where it was found (`provenance` in `results.json`: a file, a benchmark, `setup`, or `derived`). A metric nothing measured is refused, with instructions to save it from the analysis. Numbers in the summary that nothing measured are kept but marked `(unverified)`, and the writer is told not to report them. This is a provenance check, not proof: a program can still compute a wrong number, which is what the code review is for.
 - **Verdict check.** `supported` is refused while a registered criterion is unmet: a benchmark tied to the hypothesis misses its registered target, the hypothesis misses its own registered target, or none of the reported p-values (any metric named like `p`, `p_value`, `wilcoxon_p`) survives Holm correction at the registered alpha. Every result is checked again against the final measurements, and the paper's results table shows each check.
 - **Registered conditions.** Each hypothesis names the alternatives it compares (`GPT-2`, `Qwen2.5-0.5B`) and how its metric follows from them. The engine looks for each one in the saved results. `supported` and `refuted` are refused while one was never measured, and a stand-in such as `gpt2_style_mean` does not count. A result recorded as inconclusive without it is a deviation, which the paper reports.
@@ -360,7 +406,7 @@ The paper's appendix reports the pre-registration and its deviations, the re-run
 With the `memory` extra (included in `agen1[all]`) (mem0 plus the local, CPU-only fastembed embedder), every run:
 
 - **recalls** memories related to its topic, which the planner, scientist, and engineer see as unverified leads (researchers and the engineer can also call `recall`);
-- **stores** its model-read findings, hypotheses, experiment results, and a build lesson (what worked, what the benchmarks showed).
+- **stores** its model-read findings, hypotheses, experiment results, its answer and how sure it was, and a build lesson (what worked, what the benchmarks showed).
 
 So a run on a related topic next week starts from what earlier runs learned, including failed approaches.
 
@@ -414,11 +460,11 @@ Against hallucination and confabulation, agen1 also checks itself:
 
 ## What each phase does automatically
 
-1. **Planner** works out the study first: the main goal, the deliverable, the study type and domain, 3 to 6 key questions, success criteria, whether code and figures are needed, the paper's sections, and the risks (see [What agen1 decides](#what-agen1-decides-and-how-to-decide-it-yourself)); then one assignment per researcher, each naming the questions it answers. All of it is saved in `plan.json`, and every later agent works toward that goal.
+1. **Mind** thinks the question through before anything is planned, and again after the reading, after the results, and before the paper (see [How it thinks](#how-it-thinks)). **Planner** then works out the study: the main goal, the deliverable, the study type and domain, 3 to 6 key questions, success criteria, whether code and figures are needed, the paper's sections, and the risks (see [What agen1 decides](#what-agen1-decides-and-how-to-decide-it-yourself)); then one assignment per researcher, each naming the questions it answers. All of it is saved in `plan.json`, and every later agent works toward that goal.
 2. **Researchers** search, read, and save source-linked notes. A watchdog cancels agents with no progress within `--stall-seconds`; three identical calls, eight unproductive actions, ten actions without a note, or four consecutive failures also stop one. A model-based reviewer can redirect or stop workers every 30 s.
 3. **Gap review**: when the assignments are done and at least 3 minutes of research remain, a reviewer checks the findings against the key questions and sends researchers after the unanswered or weakly supported ones (up to two follow-up rounds).
 4. **Research restarts**: if a researcher fails or sources remain unread, research restarts while research time remains (up to `--max-restarts`), alternating `agents-simplified` (reasoning off, smaller context) and `direct` (the engine searches with the key questions and asks the model about one source at a time, the ones that bear on the question first; if the model is down it saves labelled verbatim excerpts). A successor is told what the earlier researcher tried, why it stopped, and what to do instead.
-5. **Scientist** proposes hypotheses (falls back to yours, or to one that compares the main approach with a baseline, if the model fails), or says why no experiment here would help.
+5. **Scientist** sets up the hypotheses, or the measurements, requirements, or other aims that the way of working asks for (falls back to yours, or to one made from the question, if the model fails), or says why no experiment here would help.
 6. **Lead and engineers** build and test as described above, with automatic benchmark runs and git checkpoints. The hypotheses are pre-registered first, a code reviewer checks the experiments before the build may end, and the benchmarks are reproduced in a clean copy at the end (see [Integrity of the experiments](#integrity-of-the-experiments)).
 7. **Editor** decides what the paper contains now that the results are in: its sections, and which figures and tables help the reader. It cannot leave out the engine's own results table, and whatever it leaves out is listed in the appendix with the reason.
 8. **Writer** produces the paper from every note (or analyst digests of them) plus the hypotheses, benchmark measurements, recorded results, and figures and tables. Citations must be real source IDs, or an honest fallback paper is assembled from the saved files instead. A hypothesis without a recorded result is reported as untested. The paper states the research questions and answers each, and its conclusion says whether each success criterion was met. See [the paper](#the-paper).
@@ -441,13 +487,15 @@ Every agent role sees only what its job needs, sized from the model's real conte
 
 | Agent | Job | What it sees |
 | --- | --- | --- |
+| Mind | question the study: what is really asked, what to believe and how surely, which way of working suits, what to find out next | the question, its own earlier thoughts, the findings, the results and what speaks against them, and what other models said |
+| Other models | give an independent view, and look for what is wrong with the answer | the question, the findings in brief, the results, and the lab's questions to them; never what the lab or the others think, except the answer they are to attack |
 | Planner | plan the study: goal, key questions, success criteria, code or not, figures or not, the paper's sections, assignments | topic, recalled memories, a summary of saved evidence, corrections, and in a refinement what failed |
 | Researchers (parallel) | search, read, save source-linked notes | its assignment, its own conversation, its action log, recent shared notes and sources |
 | Reviewer | redirect or stop circling researchers | the study plan, each researcher's recent calls and outcomes, shared evidence |
 | Gap reviewer | send researchers after unanswered key questions | the study plan and every finding |
 | Extractor | pull findings from one source (direct research) | that one source |
 | Analysts (parallel) | condense notes that outgrow a window into cited digests | one slice of the notes each |
-| Scientist | propose testable hypotheses | every note, or analyst digests when they do not fit |
+| Scientist | set up hypotheses, or the aims of another way of working | every note, or analyst digests when they do not fit, and what the mind expects and wants to know |
 | Lead engineer | keep the build's plan | hypotheses, recorded results, benchmark standings with hints, the plan with what each step still misses, reports, file list |
 | Engineers (one per task) | build, run, measure, report | its task, its hypothesis, the latest task reports, its own conversation |
 | Compactor | summarize an agent's oldest turns | the turns being compacted and the earlier summary |
@@ -491,7 +539,8 @@ Engineers start each task with a fresh memory and hand back a report, so a multi
 | `ideas.json`, `autopilot.json` | The run's ideas, each with its reason, plan, state, and what came of it; how far the run goes by itself |
 | `BENCHMARKS.md` | Live benchmark scoreboard |
 | `benchmarks/history.jsonl`, `benchmarks/latest.json` | Every benchmark run: status, metrics, output tail, trigger |
-| `hypotheses.json` | Hypotheses with experiment, baseline, metric, goal, citations |
+| `mind.json` | What the lab thinks: its answer and how sure it is, how that changed, the way of working and why, its questions, and what other models said at each moment |
+| `hypotheses.json` | Hypotheses, or other aims, with experiment, baseline, metric, goal, citations |
 | `results.json` | Recorded verdicts with metrics and the benchmark standings at that moment |
 | `build.json` | Build summary: results, benchmarks, how the build ended, files |
 | `workplan.json` | The build's plan: every step, its conditions, attempts, and state |
@@ -527,7 +576,7 @@ Known secrets (environment variables named `*API_KEY*`, `*TOKEN*`, `*SECRET*`, `
 | `agen1 add-material --run-dir DIR --proposal/--material FILE` | Import files into a stopped run |
 | `agen1 doctor` | Check keys, optional features, and model connectivity |
 
-Main `run` options: `--hours`/`--seconds`, `--research-time`, `--autopilot on|suggest|off`, `--refine [FOCUS|IDEA]`, `--next` and `--write-only` (with `--run-dir`), `--build`, `--research-only`, `--browser auto|show|off`, `--hypothesis`, `--max-hypotheses`, `--follow-ups`, `--command-timeout`, `--bench-interval`, `--base-url`, `--model`, `--workers`, `--llm-concurrency`, `--request-timeout`, `--stall-seconds`, `--max-restarts`, `--no-reasoning`, `--context-limit`, `--compact-at`, `--context-chars`, `--max-output-tokens`, `--max-tokens`, `--access full|restricted` (default full: research agents also get a shell, and file tools reach what the sandbox allows), `--sandbox auto|on|off`, `--allow-read PATH`, `--memory*`, `--verbose`, `--demo`. See `agen1 run --help`.
+Main `run` options: `--hours`/`--seconds`, `--research-time`, `--autopilot on|suggest|off`, `--refine [FOCUS|IDEA]`, `--next` and `--write-only` (with `--run-dir`), `--build`, `--research-only`, `--way auto|read|measure|test|explore|build|derive|replicate`, `--advisors auto|none|MODEL,...`, `--no-think`, `--browser auto|show|off`, `--hypothesis`, `--max-hypotheses`, `--follow-ups`, `--command-timeout`, `--bench-interval`, `--base-url`, `--model`, `--workers`, `--llm-concurrency`, `--request-timeout`, `--stall-seconds`, `--max-restarts`, `--no-reasoning`, `--context-limit`, `--compact-at`, `--context-chars`, `--max-output-tokens`, `--max-tokens`, `--access full|restricted` (default full: research agents also get a shell, and file tools reach what the sandbox allows), `--sandbox auto|on|off`, `--allow-read PATH`, `--memory*`, `--verbose`, `--demo`. See `agen1 run --help`.
 
 Exit codes for `run`: `0` findings or results were recorded; `2` the session completed without any; `1` configuration or execution error. None certifies scientific quality.
 
@@ -554,4 +603,4 @@ The suite covers research, recovery, deadlines, materials, HTTP, and the build p
 
 `tests/test_browser.py` also drives the real browser when Electron is installed, and `tests/test_sandbox.py` the real sandbox where the computer has one; they skip that part otherwise, unless `AGEN1_TEST_ALL=1` is set, as in CI.
 
-Modules: `engine.py` (scheduling and research), `strategy.py` (what agen1 decides from the question, and planning by rule), `workplan.py` (the build's plan and the conditions of its steps), `criteria.py` (success criteria that test their hypothesis), `skeptic.py` (registered conditions, and the reviews of designs and results), `evidence.py` (outdated figures and tables, and faults in the data), `bench.py` (the `bench` command), `evaluate.py` (the `eval` command), `sandbox.py` (what agents' commands can reach), `standing.py` (kinds of sources), `paperstats.py` (the statistics toolkit copied into every project), `browser.py` and `browser_app/` (agen1's browser), `writer.py` (the paper, its notice and appendix, and the fact-check), `engine_base.py` (shared prompts and helpers), `context.py` (conversations, compaction, analyst digests), `builder.py` (hypotheses, lead, and engineers), `build_tools.py` (the engineers' tools), `build_shared.py` (build prompts and helpers), `benchmarks.py` (manifest, runs, scoreboard), `processes.py` (commands and background jobs), `memory.py` (mem0), `tools.py` (research tools), `network.py` (model client and HTTP), `storage.py` (evidence and logs), `dashboard.py` (`status`/`watch`), `scout.py` (other ways, what comes next, and lessons), `ideas.py` (the list of ideas), `autopilot.py` (whether a run goes on), `activity.py` (the log as agents and their steps), `ui.py` and `ui_app/` (the page in your browser), `cli.py`. `demo.py` is a synthetic transport for offline demos and tests.
+Modules: `engine.py` (scheduling and research), `mind.py` (what the lab asks itself and believes), `counsel.py` (other models it asks), `ways.py` (ways of working, and kinds of aims with their verdicts), `aims.py` (how the scientist sets them up), `strategy.py` (what agen1 decides from the question, and planning by rule), `workplan.py` (the build's plan and the conditions of its steps), `criteria.py` (success criteria that test their hypothesis), `skeptic.py` (registered conditions, and the reviews of designs and results), `evidence.py` (outdated figures and tables, and faults in the data), `bench.py` (the `bench` command), `evaluate.py` (the `eval` command), `sandbox.py` (what agents' commands can reach), `standing.py` (kinds of sources), `paperstats.py` (the statistics toolkit copied into every project), `browser.py` and `browser_app/` (agen1's browser), `writer.py` (the paper, its notice and appendix, and the fact-check), `engine_base.py` (shared prompts and helpers), `context.py` (conversations, compaction, analyst digests), `builder.py` (hypotheses, lead, and engineers), `build_tools.py` (the engineers' tools), `build_shared.py` (build prompts and helpers), `benchmarks.py` (manifest, runs, scoreboard), `processes.py` (commands and background jobs), `memory.py` (mem0), `tools.py` (research tools), `network.py` (model client and HTTP), `storage.py` (evidence and logs), `dashboard.py` (`status`/`watch`), `scout.py` (other ways, what comes next, and lessons), `ideas.py` (the list of ideas), `autopilot.py` (whether a run goes on), `activity.py` (the log as agents and their steps), `ui.py` and `ui_app/` (the page in your browser), `cli.py`. `demo.py` is a synthetic transport for offline demos and tests.

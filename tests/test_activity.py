@@ -158,6 +158,32 @@ class JobTests(Log):
         self.assertEqual((len(self.activity.sessions), self.job('benchmarks')['status'], self.job('benchmarks')['title']), (1, 'done', 'You ran the benchmarks'))
 
 
+class ThoughtTests(Log):
+    def test_each_moment_of_thought_is_a_job_with_whom_it_asked(self):
+        answer = {'text': 'The index wins', 'sure': 'fairly sure'}
+        self.log(('coordinator', 'start', 'Research topic: x', {}),
+                 ('mind', 'thinking', 'Thinking before the plan', {'moment': 'before the plan'}), ('mind', 'llm_request', 'Requesting', {'messages': []}), ('mind', 'llm_response', 'Received', {'content': '{}'}),
+                 ('mind', 'thought', 'Its own first thought (leaning), before it hears anybody: The index wins', {}),
+                 ('counsel-1', 'asked', 'Asked large', {'by': 'mind'}), ('counsel-2', 'asked', 'Asked small', {'by': 'mind'}),
+                 ('counsel-1', 'llm_request', 'Requesting large', {'messages': []}), ('counsel-1', 'llm_response', 'Received', {'content': '{}'}),
+                 ('counsel-1', 'answered', 'large: It depends', {}), ('counsel-2', 'error', 'small did not answer within 9s', {}))
+        job = self.job('mind')
+        self.assertEqual((job['title'], job['phase'], job['status']), ('Think the question through, and choose how to work', 'plan', 'running'))
+        self.log(('mind', 'moment', 'The index wins (fairly sure)', {'thought': {'moment': 'before the plan', 'answer': answer}}),
+                 ('mind', 'thinking', 'Thinking after the results', {'moment': 'after the results'}), ('mind', 'moment', 'Nothing came of this thought', {}))
+        first, second = self.job('mind', 0), self.job('mind', 1)
+        self.assertEqual([(s['text'], s['state'], s.get('outcome')) for s in first['steps'] if s['kind'] == 'work'], [('Asked large', 'ok', 'large: It depends'), ('Asked small', 'failed', 'small did not answer within 9s')])
+        self.assertIn('reply', first['steps'][1])
+        self.assertEqual((first['status'], first['text'], second['status'], second['phase']), ('done', 'The index wins (fairly sure)', 'failed', 'build'))
+
+    def test_what_an_engineer_asks_is_their_own_step(self):
+        self.log(('coordinator', 'start', 'Research topic: x', {}), ('lead', 'task', 'Task #1', {'task': {'id': 1, 'title': 'A'}}), ('engineer-1', 'tool_call', 'Calling ask: Why is it flat?', {'tool': 'ask', 'args': {'question': 'Why is it flat?'}}),
+                 ('counsel-1', 'asked', 'Asked large', {'by': 'engineer-1'}), ('counsel-1', 'answered', 'large: The labels', {}),
+                 ('engineer-1', 'tool_result', 'ask completed', {'result': {'answers': [{'by': 'large', 'answer': 'The labels'}], 'note': 'Opinions'}}))
+        self.assertEqual([j['agent'] for j in self.activity.jobs], ['engine', 'engineer-1'])
+        self.assertEqual([(s['tool'], s['text'], s['outcome']) for s in self.job('engineer-1')['steps']], [('ask', 'Why is it flat?', 'large: The labels')])
+
+
 class ReadingTests(Log):
     def test_only_what_is_new_is_read_and_only_what_changed_is_sent(self):
         self.log(('coordinator', 'start', 'Research topic: x', {}), ('lead', 'task', 'Task #1', {'task': {'id': 1, 'title': 'A'}}))
@@ -222,7 +248,7 @@ class DemoRunTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(by_agent['researcher-1'][0]['title'].startswith('DEMO: examine synthetic evidence'))
             self.assertLessEqual({'planner', 'scientist', 'lead', 'writer'}, by_agent.keys())
             self.assertEqual([s['tool'] for s in by_agent['engineer-1'][0]['steps'] if s['kind'] == 'tool'],
-                             ['write_file', 'write_file', 'write_file', 'run_benchmarks', 'record_result', 'finish'])
+                             ['write_file', 'write_file', 'write_file', 'run_benchmarks', 'record_result', 'add_table', 'finish'])
             self.assertEqual([j for j in activity.jobs if j['status'] == 'running'], [])
             self.assertEqual({j['phase'] for j in activity.jobs}, {'plan', 'research', 'build', 'paper'})
 

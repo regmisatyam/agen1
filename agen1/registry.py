@@ -11,13 +11,14 @@ import json
 from pathlib import Path
 
 from .storage import atomic_json
+from .ways import is_open
 
 
 FILE = "preregistration.json"
 HYPOTHESIS_FIELDS = ("statement", "metric", "goal", "target", "baseline", "experiment", "analysis")
 # The values the metric was expected to have, which show that the criterion tests the statement, the conditions
 # the verdict depends on, and how the metric follows from them.
-EXPECTED_FIELDS = ("if_true", "if_false", "conditions", "formula", "follows")
+EXPECTED_FIELDS = ("kind", "expected", "if_true", "if_false", "conditions", "formula", "follows")
 CRITERION_FIELDS = ("metric", "goal", "target", "hypothesis")
 
 
@@ -128,6 +129,9 @@ class Registry:
                 # An amended hypothesis is judged by its amended criterion, whatever the manifest still says.
                 judged.append({**benchmark, "goal": own["goal"], "target": own["target"]})
                 continue
+            if is_open(own) and benchmark.get("metric") == own.get("metric") and benchmark.get("target") is not None:
+                # What is only measured cannot miss a target, whatever an engineer wrote into the manifest.
+                benchmark = {**benchmark, "target": None}
             # A benchmark of the hypothesis's own metric is judged by the hypothesis's target when it names
             # none. This comes before the comparison below, which would call the missing target a change.
             if benchmark.get("target") is None and own.get("target") is not None and benchmark.get("metric") == own.get("metric"):
@@ -171,5 +175,5 @@ class Registry:
 
     def summary(self):
         data = self.load()
-        return {"hypotheses": [{k: h.get(k) for k in ("id", "revision", "metric", "goal", "target", "registered", "sha256")} | ({"amended": h["amended"]} if h.get("amended") else {}) for h in data["hypotheses"]],
+        return {"hypotheses": [{k: h.get(k) for k in ("id", "revision", "metric", "goal", "target", "registered", "sha256")} | ({"kind": h["kind"]} if h.get("kind") else {}) | ({"amended": h["amended"]} if h.get("amended") else {}) for h in data["hypotheses"]],
                 "benchmarks": data["benchmarks"], "deviations": data["deviations"]}

@@ -2,6 +2,8 @@
 figures, and tables. Shell commands run with the OS user's full permissions."""
 from .build_shared import *  # noqa: F401,F403
 from . import criteria
+from .counsel import ASK_ARGS
+from .ways import GOOD, called, find, is_open, kind_of, read_verdict, word
 from .build_shared import (asyncio, csv, io, json, os, Path, re, shutil, time, evidence, integrity, refine, skeptic, number, history,
                            Benchmarks, Processes, command_env, machine_summary, run_command, atomic_json)
 
@@ -9,6 +11,8 @@ from .build_shared import (asyncio, csv, io, json, os, Path, re, shutil, time, e
 # A command that begins by sleeping this long or longer is waiting for something.
 SLEEP = re.compile(r"^\s*sleep\s+(\d+(?:\.\d+)?)([smh]?)\b")
 LONGEST_SLEEP = 10
+# Seconds other models have to answer an engineer's question.
+ASK_SECONDS = 180
 
 
 class BuildTools:
@@ -148,16 +152,23 @@ class BuildTools:
         listing = [self.rel(Path(p)) for p in files[:limit]]
         return listing, len(files) > limit
 
+    @property
+    def known(self):
+        """The engineers' tools and their arguments. They can ask other models only where there are some."""
+        return BUILD_ARGS | ({"ask": ASK_ARGS} if self.engine.counsel.for_agents else {})
+
     async def execute(self, agent, tool, args):
-        if tool not in BUILD_ARGS:
-            raise ValueError(f"Unknown tool {tool}. Available: {', '.join(BUILD_ARGS)}")
-        required, optional = BUILD_ARGS[tool]
+        if tool not in (known := self.known):
+            raise ValueError(f"Unknown tool {tool}. Available: {', '.join(known)}")
+        required, optional = known[tool]
         missing = [name for name in required if name not in args]
         if missing:
             raise ValueError(f"{tool} requires {', '.join(missing)}. Call it as " + json.dumps({"tool": tool, "args": {name: "..." for name in required}}))
         args = {name: value for name, value in args.items() if name in required or name in optional}
         if tool in DELEGATED:
             return await self.engine.tools.execute(agent, tool, args)
+        if tool == "ask":
+            return await self.engine.counsel.consult(agent, agent, args["question"], max(5, min(ASK_SECONDS, self.engine.remaining() / 4)))
         if tool == "finish":
             return {"finished": True, "reason": str(args.get("reason") or "build complete")[:1000]}
         return await getattr(self, tool)(**args)
@@ -310,7 +321,7 @@ class BuildTools:
 
     async def amend_criterion(self, hypothesis, goal, target, if_true, if_false, reason):
         """Correct a criterion that cannot test its statement, in the open: a new revision that needs a fresh result."""
-        index = next((i for i, h in enumerate(self.hypotheses) if h["id"].lower() == str(hypothesis).strip().lower()), None)
+        index = next((i for i, h in enumerate(self.hypotheses) if h is find(self.hypotheses, hypothesis)), None)
         if index is None:
             raise ValueError(f"hypothesis must be one of {', '.join(h['id'] for h in self.hypotheses)}")
         old = self.hypotheses[index]
@@ -333,19 +344,19 @@ class BuildTools:
                 "message": f"Update the goal and target of its benchmark in benchmarks.json to match, run the experiment again, and record a new result for {new['id']}."}
 
     async def record_result(self, hypothesis, verdict, summary, metrics=None, conditions=None):
-        by_id = {h["id"].lower(): h for h in self.hypotheses}
-        chosen = by_id.get(str(hypothesis).strip().lower())
+        chosen = find(self.hypotheses, hypothesis)
         if chosen is None:
             raise ValueError(f"hypothesis must be one of {', '.join(h['id'] for h in self.hypotheses)}")
-        verdict = str(verdict).strip().lower()
-        if verdict not in VERDICTS:
-            raise ValueError("verdict must be supported, refuted, or inconclusive")
+        verdict = read_verdict(chosen, verdict)
+        shown, missed = word(chosen, verdict), kind_of(chosen).words.get("refuted", "")
         if not isinstance(summary, str) or len(summary.strip()) < 20:
             raise ValueError("summary must say what was run, on which data, against which baseline")
         metrics = {} if metrics is None else metrics
         if not isinstance(metrics, dict) or len(metrics) > 40:
             raise ValueError("metrics must be an object of at most 40 measured values")
         metrics = {str(k)[:64]: (v if number(v) else str(v)[:200]) for k, v in metrics.items()}
+        if verdict == "answered" and not any(map(number, metrics.values())):
+            raise ValueError(f"{chosen['id']} is {shown} only with its numbers: give the measured value of every condition in metrics")
         summary = self.journal.clean(summary.strip()[:4000])
         # The numbers must have been measured, and a supported verdict must meet the registered criteria.
         measured, setup = await asyncio.to_thread(integrity.collect, self.project, self.config.run_dir, self.authored, self.setup_text(), self.commands())
@@ -370,16 +381,16 @@ class BuildTools:
         check = integrity.assess(chosen, self.benchmarks.registry.load(), history(self.config.run_dir), metrics)
         flat = [item for item in await asyncio.to_thread(integrity.flat_outcomes, self.project, [*metrics, chosen.get("metric")])
                 if item["column"].lower() in {str(k).lower() for k in metrics} | {str(chosen.get("metric")).lower()} or not metrics]
-        if verdict == "supported" and check["met"] is False:
-            raise ValueError(f"{chosen['id']} cannot be recorded as supported: {'; '.join(check['problems'])}. These criteria were registered before "
-                             "the results (preregistration.json) and changing them now does not count. Record refuted or inconclusive with what "
+        if verdict in GOOD and check["met"] is False:
+            raise ValueError(f"{chosen['id']} cannot be recorded as {shown}: {'; '.join(check['problems'])}. These criteria were registered before "
+                             f"the results (preregistration.json) and changing them now does not count. Record {missed + ' or ' if missed else ''}inconclusive with what "
                              "the measurements show, or improve the system, re-run the experiment and benchmarks, and record again.")
         # A verdict is about the registered comparison, so every condition it names must have been measured.
         ran = skeptic.measured_conditions(chosen, await asyncio.to_thread(self.labels), conditions) if chosen.get("conditions") else []
         missing = skeptic.not_run(ran)
         if missing and verdict != "inconclusive":
-            raise ValueError(f"{chosen['id']} cannot be recorded as {verdict}: it was registered to compare {', '.join(chosen['conditions'])}, and nothing saved under results/ "
-                             f"measures {', '.join(missing)}. What ran instead tests another statement. Run {'it' if len(missing) == 1 else 'them'} on the same data with the same "
+            raise ValueError(f"{chosen['id']} cannot be recorded as {shown}: it was registered to compare {', '.join(chosen['conditions'])}, and nothing saved under results/ "
+                             f"measures {', '.join(missing)}. What ran instead {'answers another question' if is_open(chosen) else 'tests another statement'}. Run {'it' if len(missing) == 1 else 'them'} on the same data with the same "
                              "analysis, save the raw rows with a column that names the condition, and record again. If it did run and was saved under another label, pass "
                              f"conditions, e.g. {json.dumps({missing[0]: 'the label in the file'})}; never give a substitute's label. If it cannot run here, record inconclusive "
                              "and say why.")
@@ -395,11 +406,11 @@ class BuildTools:
                  | ({"edges": edges} if edges else {}) | ({"conditions": ran} if ran else {}) | ({"surprise": surprise} if surprise else {})
         if chosen.get("conditions"):
             self.benchmarks.registry.record_conditions(chosen, chosen["conditions"], missing)
-        self.journal.event("builder", "result", f"{chosen['id']} {verdict}: {record['summary'][:300]}", result=record)
+        self.journal.event("builder", "result", f"{chosen['id']} {shown}: {record['summary'][:300]}", result=record)
         self.results.append(record)
         atomic_json(self.results_path, self.results)
         await self.engine.memory.remember(
-            f"Experiment result for hypothesis '{chosen['statement'][:300]}' (topic: {self.config.topic[:200]}): {verdict}. "
+            f"Experiment result for {called([chosen])} '{chosen['statement'][:300]}' (topic: {self.config.topic[:200]}): {shown}. "
             f"{record['summary'][:1500]} Metrics: {json.dumps(metrics)[:500]}", "result",
             topic=self.config.topic[:200], run=self.config.run_dir.name, verdict=verdict)
         try:
@@ -426,10 +437,10 @@ class BuildTools:
     def artifact_hypothesis(self, hypothesis):
         if not hypothesis:
             return ""
-        chosen = {h["id"].lower(): h["id"] for h in self.hypotheses}.get(str(hypothesis).strip().lower())
+        chosen = find(self.hypotheses, hypothesis)
         if chosen is None:
             raise ValueError(f"hypothesis must be one of {', '.join(h['id'] for h in self.hypotheses)}, or left out")
-        return chosen
+        return chosen["id"]
 
     def register(self, kind, source, caption, hypothesis):
         """Add or update a figure or table in figures.json; the paper is written from it."""

@@ -22,13 +22,14 @@ import shutil
 
 from . import ideas
 from .storage import atomic_json
+from .ways import GOOD, kind_of, word
 
 
 FEEDBACK = "feedback.json"
 # What an iteration leaves behind, copied to iterations/<n>/ before the next one starts.
 ARCHIVED = ("paper.md", "paper.html", "plan.json", "hypotheses.json", "results.json", "build.json", "summary.json",
             "verification.json", "figures.json", "BENCHMARKS.md", "preregistration.json", "reproduction.json", "code_review.json",
-            "results_review.json")
+            "results_review.json", "mind.json")
 # Sections of a paper that say what is still open.
 OPEN_SECTIONS = re.compile(r"conclusion|future|limitation|threat|open problem|discussion", re.I)
 SUCCESS = ("pass", "measured")
@@ -171,15 +172,19 @@ def outcomes(run_dir):
         paper = (run / "paper.md").read_text(encoding="utf-8")
     except OSError:
         paper = ""
-    unsuccessful, standing = [], []
+    unsuccessful, standing, by_id = [], [], {h["id"]: h for h in hypotheses}
     for h in hypotheses:
         record = results.get(h["id"])
         if record is None:
-            unsuccessful.append(f"{h['id']} was never tested: {h['statement'][:300]}")
-        elif record.get("verdict") != "supported":
-            unsuccessful.append(f"{h['id']} was {record.get('verdict')}: {h['statement'][:300]} Outcome: {str(record.get('summary'))[:500]}")
+            unsuccessful.append(f"{h['id']} was never {'tested' if kind_of(h).name == 'hypothesis' else 'settled'}: {h['statement'][:300]}")
+        elif record.get("verdict") not in GOOD:
+            unsuccessful.append(f"{h['id']} was {word(h, record.get('verdict'))}: {h['statement'][:300]} Outcome: {str(record.get('summary'))[:500]}")
         else:
-            standing.append(f"{h['id']} supported: {h['statement'][:300]} ({str(record.get('summary'))[:300]})")
+            standing.append(f"{h['id']} {word(h, record['verdict'])}: {h['statement'][:300]} ({str(record.get('summary'))[:300]})")
+    # What an exploration found is a guess until it was tested on data that did not suggest it.
+    explored = [h["id"] for h in hypotheses if kind_of(h).name == "exploration" and (results.get(h["id"]) or {}).get("verdict") == "answered"]
+    if explored and not any(kind_of(h).name == "hypothesis" and h["id"] in results for h in hypotheses):
+        unsuccessful.append(f"What stood out in {', '.join(explored)} was never tested on fresh data")
     for b in build.get("benchmarks") or []:
         if b.get("status") not in SUCCESS:
             target = f" against target {b.get('target')}" if b.get("target") is not None else ""
@@ -193,7 +198,7 @@ def outcomes(run_dir):
     for record in build.get("results") or []:
         check = record.get("check") or {}
         if record.get("verdict") == "supported" and check.get("met") is False:
-            unsuccessful.append(f"{record.get('hypothesis')} was recorded as supported, but the final measurements miss its registered criteria: "
+            unsuccessful.append(f"{record.get('hypothesis')} was recorded as {word(by_id.get(record.get('hypothesis')), 'supported')}, but the final measurements miss its registered criteria: "
                                 + "; ".join(check.get("problems") or [])[:400])
     reproduction = read_json(run / "reproduction.json", {}) or {}
     for row in reproduction.get("benchmarks") or []:
@@ -222,7 +227,7 @@ def outcomes(run_dir):
     failed = [f"{t.get('title', '')[:100]}: {str(t.get('report', ''))[:400]}" for t in build.get("tasks") or [] if t.get("outcome") == "failed"][-6:]
     return {"topic": summary.get("topic") or plan.get("topic") or "", "goal": plan.get("goal") or "",
             "unsuccessful": unsuccessful, "standing": standing, "failed_tasks": failed, "open": open_sections(paper),
-            "results": [{"hypothesis": hid, "statement": r.get("statement"), "verdict": r.get("verdict"), "summary": str(r.get("summary"))[:600],
+            "results": [{"hypothesis": hid, "statement": r.get("statement"), "verdict": word(by_id[hid], r.get("verdict")), "summary": str(r.get("summary"))[:600],
                          "metrics": r.get("metrics")} for hid, r in results.items()],
             "hypotheses": hypotheses, "has_paper": bool(paper)}
 
@@ -254,7 +259,7 @@ def idea_prompt(refinement, limit):
     idea = refinement["idea"]
     who = "The user gave it" if idea.get("by") == "you" else "The user chose it from the lab's list" if idea.get("status") == "chosen" else "The lab chose it itself, from what the results so far suggest"
     lines = [f"This is iteration {refinement['iteration']} of the study. It takes up one idea. {who}.\n{ideas.text(idea)}" + (f"\n  What it should bring: {idea['gain']}" if idea.get("gain") else ""),
-             "Do what this idea asks, and build on what the study has. The results so far stand, whether they support their hypotheses or refute them: do not produce them again, "
+             "Do what this idea asks, and build on what the study has. The results so far stand, whether or not they came out as hoped: do not produce them again, "
              "and repair what failed earlier only where the idea depends on it."]
     if refinement.get("results"):
         lines.append("Results so far:\n" + "\n".join(f"- {r.get('hypothesis')} {r.get('verdict')}: {str(r.get('statement'))[:200]} ({str(r.get('summary'))[:240]})" for r in refinement["results"]))

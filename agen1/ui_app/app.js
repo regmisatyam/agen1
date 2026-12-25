@@ -145,7 +145,7 @@ const VERBS = {
   download_paper: ["Downloading", "Downloaded"], read_source: ["Reading", "Read"], read_material: ["Reading your file", "Read your file"], list_materials: ["Listing your files", "Listed your files"],
   recall: ["Recalling", "Recalled"], note: ["Noting", "Noted"], run_benchmarks: ["Running the benchmarks", "Ran the benchmarks"], record_result: ["Recording the result of", "Recorded the result of"],
   amend_criterion: ["Correcting the criterion of", "Corrected the criterion of"], add_figure: ["Adding the figure", "Added the figure"], add_table: ["Adding the table", "Added the table"],
-  propose: ["Proposing", "Proposed"], finish: ["Finishing:", "Finished:"],
+  propose: ["Proposing", "Proposed"], finish: ["Finishing:", "Finished:"], ask: ["Asking other models:", "Asked other models:"],
 };
 function phrase(step) {
   if (step.kind !== "tool") return step.text;
@@ -153,6 +153,10 @@ function phrase(step) {
   return `${verb[step.state === "ok" ? 1 : 0]} ${step.text || ""}`.trim();
 }
 
+// How sure the lab can be, from least to most, and how each of its questions is to be settled.
+const SURE = ["guess", "leaning", "fairly sure", "sure"];
+const SETTLE = { read: "to be read up", measure: "to be measured", ask: "for others to judge" };
+const capital = text => text ? text[0].toUpperCase() + text.slice(1) : "";
 const PHASES = [["plan", "Plan"], ["research", "Research"], ["build", "Build"], ["paper", "Paper"], ["ideas", "Ideas"]];
 const MODES = [["on", "On", "Finds another way when something fails, and goes on with its best idea until the time is up."], ["suggest", "Ask me", "Finds another way when something fails. What comes after the paper is your choice."],
   ["off", "Off", "Looks for no other ways, and ends when the paper is written."]];
@@ -202,8 +206,10 @@ const named = key => LABELS[key] || key.replace(/_/g, " ").replace(/^./, letter 
 function values(data) {
   const line = [], parts = [];
   for (const [key, value] of Object.entries(data || {})) {
-    if (value === null || value === "" || value === false || key === "progress" || key === "output_bytes") continue;
-    if (Array.isArray(value) && value.length && value.every(item => item && typeof item === "object" && item.title && (item.url || item.id)))
+    if (value === null || value === "" || value === false || key === "progress" || key === "output_bytes" || key === "by") continue;
+    if (Array.isArray(value) && value.length && value.every(item => item && item.by && typeof item.answer === "string"))
+      parts.push(...value.map(item => block(`${item.by} said`, item.answer)));
+    else if (Array.isArray(value) && value.length && value.every(item => item && typeof item === "object" && item.title && (item.url || item.id)))
       parts.push(el("div", null, el("h5", null, count(value.length, "source")), el("ul", null, value.map(item => el("li", null, link(item.url, item.title), item.year && el("span", { class: "quiet" }, ` ${item.year}`))))));
     else if (typeof value === "object") parts.push(block(named(key), JSON.stringify(value, null, 2)));
     else if (typeof value === "string" && (value.length > 90 || value.includes("\n") || key === "command")) parts.push(block(named(key), value));
@@ -241,6 +247,7 @@ class Study {
     this.line = el("p", { class: "quiet" });
     this.lineMark = mark("planned");
     this.steps = el("ol", { class: "phases" });
+    this.belief = el("button", { type: "button", class: "belief", hidden: true, title: "What it thinks, and why", click: () => this.choose("thinking") }, el("b"), el("span"));
     this.modeText = el("p", { class: "quiet" });
     this.mode = choice("Autopilot", MODES, "on", (mode, before) => this.setMode(mode, before));
     this.card = el("section", { class: "card" });
@@ -250,7 +257,7 @@ class Study {
     } });
     this.panels = {};
     this.numbers = {};
-    for (const [id, text] of [["work", "Work"], ["ideas", "Ideas"], ["results", "Results"], ["paper", "Paper"]]) {
+    for (const [id, text] of [["work", "Work"], ["thinking", "Thinking"], ["ideas", "Ideas"], ["results", "Results"], ["paper", "Paper"]]) {
       this.numbers[id] = el("span", { class: "number", hidden: true });
       this.tabs.append(el("button", { type: "button", role: "tab", id: `tab-${id}`, "data-tab": id, "aria-controls": `panel-${id}`, click: () => this.choose(id) }, text, this.numbers[id]));
       this.panels[id] = el("section", { class: "gap", role: "tabpanel", id: `panel-${id}`, "aria-labelledby": `tab-${id}`, hidden: true });
@@ -258,7 +265,7 @@ class Study {
     this.buildWork();
     this.buildIdeas();
     this.node = el("div", { class: "gap" },
-      el("header", { class: "gap" }, el("div", null, this.title, this.whole), el("div", { class: "bar" }, this.lineMark, this.line), this.steps),
+      el("header", { class: "gap" }, el("div", null, this.title, this.whole), el("div", { class: "bar" }, this.lineMark, this.line), this.steps, this.belief),
       this.card,
       el("div", { class: "bar" }, el("b", null, "Autopilot"), this.mode, this.modeText),
       this.tabs, ...Object.values(this.panels));
@@ -339,6 +346,11 @@ class Study {
     if (status.tokens) parts.push(`${short(status.tokens)} tokens`);
     put(this.line, parts.join(" · "));
     this.renderPhases();
+    show(this.belief, data.belief);
+    if (data.belief) {
+      put(this.belief.children[0], `${this.working ? "Thinks now" : "Its answer"} (${data.belief.sure === "guess" ? "a guess" : data.belief.sure})`);
+      put(this.belief.children[1], data.belief.text);
+    }
     if (!this.mode.contains(document.activeElement) || this.mode.value !== data.mode) this.mode.set(data.mode);
     put(this.modeText, MODES.find(([mode]) => mode === data.mode)[2]);
     this.openIdeas = data.ideas.filter(idea => idea.status === "new" || idea.status === "chosen").length;
@@ -444,6 +456,7 @@ class Study {
 
   renderTab() {
     if (this.tab === "work") this.renderWork();
+    else if (this.tab === "thinking") this.renderThoughts();
     else if (this.tab === "ideas") this.renderIdeas();
     else if (this.tab === "results") this.renderResults();
     else this.renderPaper();
@@ -677,6 +690,62 @@ class Study {
     box.replaceChildren(...parts, links);
   }
 
+  // --- What it thinks --------------------------------------------------------------------------
+
+  async renderThoughts() {
+    const key = `${this.epoch} ${this.version} ${this.data.state}`;
+    if (this.thoughtsKey === key || this.thoughtsBusy) return;
+    this.thoughtsBusy = true;
+    try {
+      const thoughts = await api(`${this.path}/mind`), text = JSON.stringify(thoughts);
+      this.thoughtsKey = key;
+      if (this.thoughtsText !== text) { this.thoughtsText = text; exchange(this.panels.thinking, this.thoughts(thoughts)); }
+    } catch (error) { toast(error.message, true); } finally { this.thoughtsBusy = false; }
+  }
+
+  thoughts({ asked, good_answer, assumptions, way, answer, history, questions, moments, titles }) {
+    const cards = [], line = (label, text) => text && el("p", null, el("b", null, `${label}  `), text), card = (title, ...parts) => el("section", { class: "card" }, el("h2", null, title), ...parts);
+    if (answer.text) cards.push(card(this.working ? "What it thinks now" : "Its answer",
+      el("div", { class: "bar" }, sure(answer.sure), el("span", { class: "quiet" }, answer.moment)), el("p", { class: "answer" }, answer.text),
+      line("Why", answer.because), line("What would change its mind", answer.would_change),
+      line("The strongest objection", answer.objection), answer.objection && line("What it can say to that", answer.reply || "Nothing good. The objection stands."),
+      history.length ? el("details", { "data-key": "history" }, el("summary", null, "How its answer changed"), el("ol", { class: "items" }, [...history, answer].map(one => el("li", { class: "gap" }, el("div", { class: "bar" }, sure(one.sure), el("span", { class: "quiet" }, (one.iteration > 1 ? `iteration ${one.iteration}, ` : "") + one.moment)), el("p", null, one.text))))) : null));
+    if (way) {
+      const turns = moments.filter(moment => moment.turned);
+      cards.push(card("How it looks for the answer", el("h3", null, way.title), el("p", { class: "quiet" }, way.brief), way.by === "you" ? el("p", null, "You chose this way.") : line("Why", way.why),
+        ...turns.map(({ turned, moment }) => el("p", null, el("b", null, "It changed its way  "), `${capital(moment)}, from “${titles[turned.from] || turned.from}” to “${titles[turned.to] || turned.to}”. ${turned.why || ""}`)),
+        line("It would change to another way if", way.would_change),
+        way.weighed && way.weighed.length ? el("details", { "data-key": "ways" }, el("summary", null, "The ways it weighed"), el("ul", { class: "items" }, way.weighed.map(one => el("li", { class: "gap" }, el("h3", null, titles[one.way] || one.way), line("For it", one.for), line("Against it", one.against))))) : null));
+    }
+    if (asked || good_answer || assumptions.length) cards.push(card("How it understands the question", asked && el("p", null, asked), line("What a good answer looks like", good_answer),
+      assumptions.length ? el("div", null, el("b", null, "What it takes for granted, and may be false"), el("ul", { class: "dots" }, assumptions.map(one => el("li", null, one)))) : null));
+    if (questions.length) {
+      const order = { open: 0, answered: 1, dropped: 2 }, marks = { open: ["planned", "Open"], answered: ["done", "Answered"], dropped: ["stopped", "No longer matters"] };
+      cards.push(card("What it asks itself", el("ul", { class: "items" }, questions.slice().sort((a, b) => order[a.status] - order[b.status]).map(q => {
+        const [is, word] = marks[q.status] || marks.open;
+        return el("li", { class: "idea" }, el("div", { class: "bar" }, el("span", { class: "state" }, mark(is, word), word), el("span", { class: "tag" }, q.id), q.status === "open" && el("span", { class: "quiet" }, SETTLE[q.settle] || ""), el("span", { class: "quiet" }, `asked ${q.raised}`)),
+          el("h3", null, q.question), q.answer ? el("p", null, q.answer) : q.why && el("p", { class: "quiet" }, q.why), (q.heard || []).map(one => el("p", { class: "quiet" }, el("b", null, `${one.by}  `), one.text)));
+      }))));
+    }
+    if (moments.length) cards.push(card("Its thoughts, one by one", el("ul", { class: "items" }, moments.slice().reverse().map(moment => this.moment(moment, titles)))));
+    return cards.length ? cards : [el("p", { class: "empty" }, this.working ? "No thought yet. It thinks before the plan, after the reading, after the results, and before the paper." : "It did not stop to think in this study.")];
+  }
+
+  // One of the times it stopped to think: what it made of what it had, and what the others said.
+  moment(moment, titles) {
+    const line = (label, text) => text && el("p", null, el("b", null, `${label}  `), text), key = `${moment.iteration} ${moment.moment} ${moment.time}`;
+    const facts = [clock(Date.parse(moment.time) / 1000), duration(moment.seconds), moment.iteration > 1 && `iteration ${moment.iteration}`].filter(Boolean).join(" · ");
+    return el("li", { class: "idea" }, el("div", { class: "bar" }, el("h3", null, capital(moment.moment)), el("span", { class: "quiet" }, facts)),
+      moment.answer && el("div", { class: "bar" }, sure(moment.answer.sure)), moment.answer && el("p", null, moment.answer.text),
+      line("Not expected", moment.surprise), line("What changed its mind", moment.changed),
+      moment.explanations && moment.explanations.length ? el("div", null, el("b", null, "What may be the reason"), el("ul", { class: "dots" }, moment.explanations.map(one => el("li", null, one.why, one.test && el("span", { class: "quiet" }, ` To find out: ${one.test}`))))) : null,
+      ...moment.views.map((view, i) => el("details", { "data-key": `${key} ${i}` }, el("summary", null, `What ${view.by} said`), el("div", { class: "gap" },
+        view.sure && el("div", { class: "bar" }, sure(view.sure)), line("Its answer", view.answer), line("Why", view.because), view.way && line("It would", (titles[view.way] || view.way).replace(/^./, letter => letter.toLowerCase()) + (view.why ? `, because ${view.why}` : "")),
+        line("What explains the result", view.explanation), line("Another explanation", view.rival), line(view.serious === false ? "Its objection, not a serious one" : "Its objection", view.objection), line("How to check that", view.check),
+        line("What is easily overlooked", view.overlooked), line("What it would find out next", view.question), line("It said", view.text), ...Object.entries(view.replies || {}).map(([id, text]) => line(`To ${id}`, text))))),
+      line("What it made of what the others said", moment.weighed));
+  }
+
   // --- Ideas ---------------------------------------------------------------------------------
 
   buildIdeas() {
@@ -749,19 +818,19 @@ class Study {
       const results = await api(`${this.path}/results`), text = JSON.stringify(results);
       this.resultsKey = key;
       this.resultsTime = Date.now();
-      if (this.resultsText !== text) { this.resultsText = text; this.panels.results.replaceChildren(...this.results(results)); }
+      if (this.resultsText !== text) { this.resultsText = text; exchange(this.panels.results, this.results(results)); }
     } catch (error) { toast(error.message, true); } finally { this.resultsBusy = false; }
   }
 
-  results({ goal, questions, hypotheses, benchmarks, figures, checks }) {
-    const verdicts = { supported: ["done", "Supported"], refuted: ["refuted", "Refuted"], inconclusive: ["incomplete", "Undecided"], untested: ["planned", "Not tested yet"] };
+  results({ goal, questions, hypotheses, called, benchmarks, figures, checks }) {
+    const marks = { supported: "done", answered: "done", refuted: "refuted", inconclusive: "incomplete" };
     const cards = [];
-    if (goal) cards.push(el("section", { class: "card" }, el("h2", null, "Goal"), el("p", null, goal), questions.length ? el("details", null, el("summary", null, count(questions.length, "question")), el("ol", { class: "gap" }, questions.map(question => el("li", null, question)))) : null));
-    if (hypotheses.length) cards.push(el("section", { class: "card" }, el("h2", null, "Hypotheses"), el("ul", { class: "items" }, hypotheses.map(h => {
-      const [is, word] = verdicts[h.verdict] || verdicts.untested, serious = h.doubts.filter(doubt => doubt.severity !== "minor");
-      return el("li", { class: "idea hypothesis" }, el("div", { class: "bar" }, el("span", { class: "state" }, mark(is, word), word), el("span", { class: "tag" }, h.id), h.idea && el("span", { class: "tag" }, `from ${h.idea}`), h.met === false && h.verdict === "supported" && el("span", { class: "quiet" }, "but its registered criteria are not met")),
-        el("h3", null, h.statement), h.summary && el("p", null, h.summary), serious.length ? el("details", null, el("summary", null, `${count(serious.length, "objection")} of the lab's own skeptic`), el("ul", { class: "gap" }, serious.map(doubt => el("li", null, doubt.problem)))) : null,
-        h.experiment && el("details", null, el("summary", null, "How it is tested"), el("p", null, h.experiment), h.baseline && el("p", { class: "quiet" }, `Compared with: ${h.baseline}`), el("p", { class: "quiet" }, `Measured by ${h.metric}${typeof h.target === "number" ? `, ${h.goal === "min" ? "at most" : "at least"} ${figure(h.target)}` : ""}`)));
+    if (goal) cards.push(el("section", { class: "card" }, el("h2", null, "Goal"), el("p", null, goal), questions.length ? el("details", { "data-key": "questions" }, el("summary", null, count(questions.length, "question")), el("ol", { class: "gap" }, questions.map(question => el("li", null, question)))) : null));
+    if (hypotheses.length) cards.push(el("section", { class: "card" }, el("h2", null, capital(called)), el("ul", { class: "items" }, hypotheses.map(h => {
+      const test = h.kind === "hypothesis", is = marks[h.verdict] || "planned", word = h.verdict === "inconclusive" ? "Undecided" : h.verdict === "untested" ? (test ? "Not tested yet" : "Not done yet") : capital(h.word), serious = h.doubts.filter(doubt => doubt.severity !== "minor");
+      return el("li", { class: "idea hypothesis" }, el("div", { class: "bar" }, el("span", { class: "state" }, mark(is, word), word), el("span", { class: "tag" }, h.id), called === "aims" && el("span", { class: "quiet" }, capital(h.kind)), h.idea && el("span", { class: "tag" }, `from ${h.idea}`), h.met === false && h.verdict === "supported" && el("span", { class: "quiet" }, "but its registered criteria are not met")),
+        el("h3", null, h.statement), h.summary && el("p", null, h.summary), serious.length ? el("details", { "data-key": `${h.id} doubts` }, el("summary", null, `${count(serious.length, "objection")} of the lab's own skeptic`), el("ul", { class: "gap" }, serious.map(doubt => el("li", null, doubt.problem)))) : null,
+        h.experiment && el("details", { "data-key": `${h.id} design` }, el("summary", null, test ? "How it is tested" : "How it is done"), el("p", null, h.experiment), h.baseline && el("p", { class: "quiet" }, `Compared with: ${h.baseline}`), el("p", { class: "quiet" }, `Measured by ${h.metric}${typeof h.target === "number" ? `, ${h.goal === "min" ? "at most" : "at least"} ${figure(h.target)}` : ""}`)));
     }))));
     if (checks.length) cards.push(el("section", { class: "card" }, el("h2", null, "Checks"), el("ul", { class: "gap" }, checks.map(check => el("li", null, check)))));
     if (benchmarks.length) {
@@ -789,6 +858,19 @@ class Study {
   }
 }
 
+// How sure it is, as a word and as so many of four bars.
+function sure(word) {
+  const steps = SURE.indexOf(word) + 1;
+  return el("span", { class: "sure" }, el("span", { class: "bars", "aria-hidden": "true" }, SURE.map((_, i) => el("i", { class: i < steps ? "on" : null }))), word === "guess" ? "A guess" : capital(word));
+}
+
+// New content for a panel. What you had unfolded there stays so.
+function exchange(panel, nodes) {
+  const open = new Set([...panel.querySelectorAll("details[data-key][open]")].map(node => node.dataset.key));
+  panel.replaceChildren(...nodes);
+  for (const node of panel.querySelectorAll("details[data-key]")) if (open.has(node.dataset.key)) node.open = true;
+}
+
 function markdownTable(text) {
   const rows = text.trim().split("\n").map(line => line.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, "|")));
   const cell = tag => value => el(tag, { class: /^[-+−]?[\d.,]+(e[-+]?\d+)?%?$/i.test(value) ? "figure" : null }, value);
@@ -813,12 +895,17 @@ async function newStudy() {
   const build = el("select", null, [["auto", "When the question needs it"], ["always", "Always"], ["never", "Never: read and write only"]].map(([value, text]) => el("option", { value, selected: value === settings.build }, text)));
   const model = el("input", { type: "text", value: settings.model, list: "models", autocomplete: "off", spellcheck: "false" }), models = el("datalist", { id: "models" }), server = el("input", { type: "text", value: settings.base_url, autocomplete: "off", spellcheck: "false" });
   const hypotheses = el("textarea", { rows: "2", placeholder: "One on each line" }), files = el("textarea", { rows: "2", placeholder: "One path on each line, for example ~/papers/notes.pdf" });
+  const way = el("select", { change: () => explain() }, [{ id: "auto", title: "What suits the question: it chooses" }, ...settings.ways].map(({ id, title }) => el("option", { value: id, selected: id === settings.way }, title)));
+  const wayText = el("span", { class: "quiet" }), explain = () => put(wayText, way.value === "auto" ? "It weighs the ways of working, says why it takes one, and changes it when what it finds calls for another." : settings.ways.find(({ id }) => id === way.value).brief + ".");
+  explain();
+  const advisors = el("input", { type: "text", value: settings.advisors, list: "advisors", autocomplete: "off", spellcheck: "false" }), others = el("datalist", { id: "advisors" }), think = el("input", { type: "checkbox", checked: settings.think !== false });
   const demo = el("input", { type: "checkbox", change: () => check() }), health = el("p", { class: "quiet" }), start = el("button", { type: "submit", class: "button main" }, "Start");
   const check = async () => {
     if (demo.checked) return put(health, "The demo runs offline, with made-up sources. It needs no model.");
     put(health, "Looking for the model…");
     const found = await api(`/api/models?base_url=${enc(server.value)}`).catch(error => ({ ok: false, models: [], error: error.message }));
     models.replaceChildren(...found.models.map(name => el("option", { value: name })));
+    others.replaceChildren(...["auto", "none", ...found.models].map(name => el("option", { value: name })));
     const usable = found.models.length ? found.models.includes(model.value) : found.ok;
     health.className = usable ? "quiet" : "wrong";
     put(health, demo.checked ? "" : usable ? `${model.value} is ready.` : found.models.length ? `The server does not serve ${model.value}. It serves ${found.models.slice(0, 8).join(", ")}.` : `The model server does not answer: ${found.error}`);
@@ -828,7 +915,7 @@ async function newStudy() {
   const form = el("form", { class: "form gap", submit: event => {
     event.preventDefault();
     act(start, async () => {
-      const { name } = await api("/api/start", { question: question.value, hours: Number(time.value), autopilot: mode.value, build: build.value, model: model.value, base_url: server.value, hypotheses: hypotheses.value, files: files.value, demo: demo.checked });
+      const { name } = await api("/api/start", { question: question.value, hours: Number(time.value), autopilot: mode.value, build: build.value, model: model.value, base_url: server.value, hypotheses: hypotheses.value, files: files.value, way: way.value, advisors: advisors.value, think: think.checked, demo: demo.checked });
       location.hash = `#/run/${enc(name)}/work`;
     });
   } }, el("h1", null, "New study"), el("div", { class: "card" },
@@ -838,6 +925,9 @@ async function newStudy() {
     el("details", null, el("summary", null, "More options"), el("div", { class: "gap" },
       el("div", { class: "two" }, el("label", null, "Write and run code", build), el("label", null, "Model", model, models)),
       el("label", null, "Model server", server),
+      el("label", null, "How it finds the answer", way, wayText),
+      el("label", null, "Other models it asks for their view", advisors, others, el("span", { class: "quiet" }, "auto: up to three others of your model server. none: nobody. Or their names, with commas; one on another server as name@https://address/v1#VARIABLE_WITH_ITS_KEY.")),
+      el("label", { class: "check" }, think, "Stop between the phases to question itself"),
       el("label", null, "Hypotheses you want tested", hypotheses),
       el("label", null, "Files it should read", files),
       el("label", { class: "check" }, demo, "Offline demo with made-up data"))),

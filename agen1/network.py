@@ -157,6 +157,9 @@ class LLM:
         # Streaming keeps bytes flowing, because some network paths stall silent
         # responses after a few seconds, and it preserves partial text.
         self.streaming = True
+        # Hosted models may refuse what local servers expect: some take no temperature, and some call the reply's limit
+        # max_completion_tokens. Learned from their error, for the rest of the session.
+        self.takes_temperature, self.limit_field = True, "max_tokens"
 
     @property
     def max_output(self):
@@ -310,7 +313,7 @@ class LLM:
                     - (int(len(json.dumps(definitions)) / self.chars_per_token) if listed else 0))
             max_tokens = max(1, min(output_tokens, room))
             body = {"model": self.config.model, "messages": soft_switched(messages) if self.soft_switch and self.disable_thinking else messages,
-                    "temperature": self.config.temperature, "max_tokens": max_tokens, "stream": self.streaming}
+                    **({"temperature": self.config.temperature} if self.takes_temperature else {}), self.limit_field: max_tokens, "stream": self.streaming}
             # Whether this request wanted no reasoning, by the template switch or the soft switch.
             wanted_off = self.disable_thinking
             seconds = self.request_seconds(max_tokens)
@@ -337,6 +340,13 @@ class LLM:
                     # A smaller window can also shrink what is left for the reply.
                     base_output = output_tokens = min(output_tokens, self.output_budget(final))
                     messages = self.fit(agent, messages, base_output)
+                    continue
+                if not overflow and "HTTP 400" in str(e) and "max_completion_tokens" in str(e) and "max_tokens" in body:
+                    self.limit_field = "max_completion_tokens"
+                    continue
+                if not overflow and "HTTP 400" in str(e) and "temperature" in body and re.search(r"\btemperature\b", str(e)):
+                    self.takes_temperature = False
+                    self.journal.event(agent, "recovery", "The server accepts no temperature for this model; leaving it out")
                     continue
                 # Drop optional request features one at a time if the server rejects them.
                 if not overflow and "HTTP 400" in str(e) and "tools" in body and re.search(r"\btools?\b|tool.choice|function", str(e), re.I):

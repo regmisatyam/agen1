@@ -11,7 +11,7 @@ import signal
 import sys
 import time
 
-from . import autopilot, bench, browser, evaluate, ideas, sandbox
+from . import autopilot, bench, browser, counsel, evaluate, ideas, sandbox
 from .config import Config, load_env_file
 from .dashboard import read_json, render
 from .materials import import_materials
@@ -22,6 +22,7 @@ from .network import DEFAULT_CONTEXT_LIMIT, HTTP, LLM, auto_output_tokens, code_
 from .refine import add_feedback, clear_feedback, load_feedback, standing_path
 from .storage import Journal, Store, request_stop, run_lock, running, take_stop
 from .tools import Tools
+from .ways import WAYS
 
 
 DEFAULT_URL = 'http://127.0.0.1:11434/v1'
@@ -69,6 +70,15 @@ def add_run_options(run):
     building.add_argument('--build', dest='must_build', action='store_true',
                           help='Always write and run code. By default agen1 decides from the question whether the study needs any')
     building.add_argument('--research-only', dest='build', action='store_false', help='Never write code: research and write a literature paper only')
+    run.add_argument('--way', choices=('auto', *WAYS), default='auto',
+                     help='How the study goes about its question. auto (default): agen1 chooses what suits it, and may change it when the findings ask for that. Or: '
+                          + '; '.join(f'{way.id} ({way.title.lower()})' for way in WAYS.values()))
+    run.add_argument('--advisors', default=os.getenv('AGEN1_ADVISORS', 'auto'), metavar='LIST',
+                     help='Other models that agen1 asks for a second opinion. auto (default): up to three more that your model server lists; none; or your own list, '
+                          'separated by commas: MODEL, MODEL@URL, or MODEL@URL#NAME, where NAME is the environment variable that holds its key. They are sent your question and what the run '
+                          'has found so far; files that you supply go to no other server than your own (env: AGEN1_ADVISORS)')
+    run.add_argument('--no-think', dest='think', action='store_false',
+                     help='Do not stop between the phases to ask what is really asked, what is still doubtful, and whether another way of working would suit better')
     run.add_argument('--refine', nargs='?', const='', default=None, metavar='FOCUS',
                      help='Refine the run in --run-dir: archive its paper, then research and build again where it fell short '
                           '(refuted, inconclusive, or untested hypotheses, failed benchmarks, open problems, corrections). '
@@ -82,10 +92,10 @@ def add_run_options(run):
     run.add_argument('--write-only', action='store_true',
                      help="With --run-dir: research and build nothing, and write the paper again from the run's saved findings, results, and figures, "
                           'for example after the model server failed while the paper was written. The earlier paper is kept beside it')
-    run.add_argument('--hypothesis', dest='hypotheses', action='append', default=[], help='Your own hypothesis to build and test; repeat for several. Otherwise the model proposes them')
-    run.add_argument('--max-hypotheses', type=int, default=3, help='Most hypotheses the model may propose (default: 3)')
+    run.add_argument('--hypothesis', dest='hypotheses', action='append', default=[], help='Your own hypothesis to build and test; repeat for several. Otherwise the model proposes what to find out')
+    run.add_argument('--max-hypotheses', type=int, default=3, help='Most hypotheses, measurements, or other aims the model may propose (default: 3)')
     run.add_argument('--follow-ups', type=int, default=3,
-                     help='Rounds of up to two follow-up hypotheses that explain the first results, while build time is left (default: 3; 0 for none)')
+                     help='Rounds of up to two follow-ups, usually hypotheses, that explain the first results, while build time is left (default: 3; 0 for none)')
     run.add_argument('--command-timeout', type=float, default=900, help='Longest single build shell command in seconds; background processes are unlimited (default: 900)')
     run.add_argument('--bench-interval', type=float, default=300, help='Seconds between automatic benchmark runs while the builder works (default: 300)')
     run.add_argument('--proposal', type=Path, action='append', default=[], help='Research proposal file; repeat for multiple proposals')
@@ -238,6 +248,8 @@ async def doctor(args):
     if args.model not in models:
         raise ValueError(f'Requested model {args.model} is not listed by the server')
     print(f'Model {args.model} is reachable. Research API credentials have not been validated remotely.')
+    others, note = counsel.automatic(args.base_url, models, args.model)
+    print('Asked for a second opinion:', f'{", ".join(others)}' + (f', and {args.model} once more as its own doubter' if len(others) == 1 else '') + ' (--advisors names others, or none)' if others else f'{note or "no other model listed"}; the lab asks {args.model} once more, as its own doubter')
     probe = Config('doctor', Path('.'), base_url=args.base_url, model=args.model, context_limit=0, request_timeout=30)
     limit = await LLM(probe, None, HTTP(30)).detect_context_limit()
     print(f'Context window: {limit:,} tokens (reported by the server)' if limit else
